@@ -1,0 +1,11 @@
+/docifier
+*.db
+*.db-wal
+*.db-shm
+/dist/
+.env
+
+# Frontend build tooling; internal/webui/dist (the built output) IS
+# committed on purpose so `go build` works without Node installed.
+web/node_modules/
+web/dist/

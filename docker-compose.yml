@@ -1,0 +1,65 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    ports:
+      - "11434:11434"
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    # Uncomment on Linux (or Windows/WSL2) with an NVIDIA GPU and the
+    # nvidia-container-toolkit installed. Not available on macOS — Docker
+    # Desktop there cannot pass the GPU through to containers; see .env.example
+    # for running Ollama natively on the Mac host instead.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  # One-shot: pulls the models the first time, then exits. docifier waits
+  # for it to finish successfully before starting.
+  ollama-pull:
+    image: ollama/ollama:latest
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      - OLLAMA_HOST=ollama:11434
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "ollama pull ${VISION_MODEL:-qwen3-vl:4b} && ollama pull ${EMBED_MODEL:-embeddinggemma}"
+
+  docifier:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      ollama:
+        condition: service_healthy
+      ollama-pull:
+        condition: service_completed_successfully
+    ports:
+      - "8787:8787"
+    volumes:
+      - ${UPLOAD_DIR}:/data/upload
+      - ${ARCHIVE_DIR}:/data/archive
+      - docifier_db:/data/db
+    command:
+      - -upload-dir=/data/upload
+      - -archive-dir=/data/archive
+      - -db=/data/db/docifier.db
+      - -ollama-host=${OLLAMA_HOST:-http://ollama:11434}
+      - -vision-model=${VISION_MODEL:-qwen3-vl:4b}
+      - -embed-model=${EMBED_MODEL:-embeddinggemma}
+      - -http-addr=:8787
+
+volumes:
+  ollama_data:
+  docifier_db:

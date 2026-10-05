@@ -1,0 +1,7 @@
+.git
+docifier
+*.db
+*.db-wal
+*.db-shm
+README.md
+web/node_modules
