@@ -61,6 +61,8 @@ type pendingDTO struct {
 	Confidence        float64 `json:"confidence,omitempty"`
 	Error             string  `json:"error,omitempty"`
 	ErrorStage        string  `json:"errorStage,omitempty"`
+	Stage             string  `json:"stage,omitempty"`
+	StageDetail       string  `json:"stageDetail,omitempty"`
 	CreatedAt         string  `json:"createdAt,omitempty"`
 }
 
@@ -69,6 +71,7 @@ func toPendingDTO(p store.PendingItem) pendingDTO {
 		ID: p.ID, SourcePath: p.SourcePath, DocType: p.DocType, DocDate: p.DocDate,
 		Summary: p.Summary, SuggestedDir: p.SuggestedDir, SuggestedFilename: p.SuggestedFilename,
 		Rationale: p.Rationale, Confidence: p.Confidence, Error: p.Error, ErrorStage: p.ErrorStage,
+		Stage: p.Stage, StageDetail: p.StageDetail,
 	}
 	if !p.CreatedAt.IsZero() {
 		dto.CreatedAt = p.CreatedAt.Format("2006-01-02 15:04:05")
@@ -85,12 +88,18 @@ func toPendingDTOs(items []store.PendingItem) []pendingDTO {
 }
 
 type pendingListResponse struct {
-	Pending []pendingDTO `json:"pending"`
-	Errored []pendingDTO `json:"errored"`
+	Processing []pendingDTO `json:"processing"`
+	Pending    []pendingDTO `json:"pending"`
+	Errored    []pendingDTO `json:"errored"`
 }
 
 func (s *Server) handleAPIPending(w http.ResponseWriter, r *http.Request) {
 	db := s.App.DB
+	processing, err := db.PendingByStatus("processing")
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	pending, err := db.PendingByStatus("pending")
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -102,8 +111,9 @@ func (s *Server) handleAPIPending(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, pendingListResponse{
-		Pending: toPendingDTOs(pending),
-		Errored: toPendingDTOs(errored),
+		Processing: toPendingDTOs(processing),
+		Pending:    toPendingDTOs(pending),
+		Errored:    toPendingDTOs(errored),
 	})
 }
 

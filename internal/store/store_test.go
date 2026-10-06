@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 )
@@ -201,5 +202,221 @@ func TestCorrections(t *testing.T) {
 	}
 	if all[0].FinalDir != "Finance/Invoices" || all[0].FinalFilename != "2026-01-01_Acme.pdf" {
 		t.Fatalf("unexpected correction: %+v", all[0])
+	}
+}
+
+func TestErrorStageRoundTrip(t *testing.T) {
+	db := openTestDB(t)
+
+	id, err := db.InsertPending(PendingItem{
+		SourcePath: "/upload/a.pdf", Error: "ollama returned an empty response", ErrorStage: "extract",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	byID, err := db.PendingByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byID.ErrorStage != "extract" {
+		t.Errorf("PendingByID: expected ErrorStage %q, got %q", "extract", byID.ErrorStage)
+	}
+
+	errored, err := db.PendingByStatus("error")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(errored) != 1 || errored[0].ErrorStage != "extract" {
+		t.Fatalf("PendingByStatus: expected ErrorStage %q, got %+v", "extract", errored)
+	}
+}
+
+// TestOpenMigratesDatabaseMissingErrorStageColumn guards the upgrade path
+// for anyone with an existing database from before error_stage existed:
+// CREATE TABLE IF NOT EXISTS is a no-op against an already-existing table,
+// so without an explicit migration, Open would succeed but every query
+// touching error_stage would fail against that old table.
+func TestOpenMigratesDatabaseMissingErrorStageColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+
+	oldDB, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const oldSchema = `
+	CREATE TABLE pending (
+		id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+		source_path         TEXT NOT NULL UNIQUE,
+		extracted_text      TEXT,
+		doc_type            TEXT,
+		doc_date            TEXT,
+		summary             TEXT,
+		suggested_dir       TEXT,
+		suggested_filename  TEXT,
+		rationale           TEXT,
+		confidence          REAL,
+		thumbnail_png       BLOB,
+		status              TEXT NOT NULL DEFAULT 'pending',
+		error               TEXT,
+		created_at          DATETIME NOT NULL,
+		resolved_at         DATETIME
+	);`
+	if _, err := oldDB.Exec(oldSchema); err != nil {
+		t.Fatal(err)
+	}
+	if err := oldDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open on a pre-error_stage database should migrate, not fail: %v", err)
+	}
+	defer db.Close()
+
+	id, err := db.InsertPending(PendingItem{SourcePath: "/upload/a.pdf", Error: "boom", ErrorStage: "embed"})
+	if err != nil {
+		t.Fatalf("insert after migration: %v", err)
+	}
+	got, err := db.PendingByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ErrorStage != "embed" {
+		t.Errorf("expected ErrorStage %q after migration, got %q", "embed", got.ErrorStage)
+	}
+}
+
+func TestMarkProcessingIsVisibleBeforeResultsExist(t *testing.T) {
+	db := openTestDB(t)
+
+	id, err := db.MarkProcessing("/upload/a.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	item, err := db.PendingByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.Status != "processing" {
+		t.Errorf("expected status processing, got %q", item.Status)
+	}
+
+	processing, err := db.PendingByStatus("processing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(processing) != 1 || processing[0].SourcePath != "/upload/a.pdf" {
+		t.Fatalf("expected the item in the processing list, got %+v", processing)
+	}
+}
+
+// TestMarkProcessingThenInsertPendingTransitionsStatus guards the full
+// real-world sequence: a file is marked processing the instant it's picked
+// up (so it's visible immediately), then overwritten once the pipeline
+// actually finishes — it must end up in exactly one status, not both.
+func TestMarkProcessingThenInsertPendingTransitionsStatus(t *testing.T) {
+	db := openTestDB(t)
+
+	if _, err := db.MarkProcessing("/upload/a.pdf"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertPending(PendingItem{SourcePath: "/upload/a.pdf", DocType: "invoice"}); err != nil {
+		t.Fatal(err)
+	}
+
+	processing, err := db.PendingByStatus("processing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(processing) != 0 {
+		t.Errorf("expected nothing left in processing once results land, got %+v", processing)
+	}
+
+	pending, err := db.PendingByStatus("pending")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].DocType != "invoice" {
+		t.Fatalf("expected the finished item in pending, got %+v", pending)
+	}
+}
+
+// TestMarkProcessingClearsStaleErrorOnRetry guards the retry path: marking
+// a previously-failed item as processing again must clear its old
+// error/stage, so a slow second attempt doesn't still show the first
+// attempt's failure while it's running.
+func TestMarkProcessingClearsStaleErrorOnRetry(t *testing.T) {
+	db := openTestDB(t)
+
+	if _, err := db.InsertPending(PendingItem{SourcePath: "/upload/a.pdf", Error: "boom", ErrorStage: "extract"}); err != nil {
+		t.Fatal(err)
+	}
+
+	id, err := db.MarkProcessing("/upload/a.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	item, err := db.PendingByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.Status != "processing" || item.Error != "" || item.ErrorStage != "" {
+		t.Errorf("expected a clean processing state, got status=%q error=%q stage=%q", item.Status, item.Error, item.ErrorStage)
+	}
+}
+
+// TestSetStageUpdatesWhileProcessing guards the "busy and making progress"
+// feature: each pipeline stage (extract/embed/catalog/suggest) and
+// in-stage detail (e.g. tokens generated) must become visible on the
+// processing item as the pipeline moves through it.
+func TestSetStageUpdatesWhileProcessing(t *testing.T) {
+	db := openTestDB(t)
+
+	id, err := db.MarkProcessing("/upload/a.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.SetStage("/upload/a.pdf", "extract", "140 tokens generated (12s)"); err != nil {
+		t.Fatal(err)
+	}
+
+	item, err := db.PendingByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.Stage != "extract" || item.StageDetail != "140 tokens generated (12s)" {
+		t.Errorf("unexpected stage state: %+v", item)
+	}
+}
+
+// TestSetStageDoesNotResurrectFinishedItem guards against a race where a
+// stage update from a Generate call still in flight arrives after the
+// pipeline has already recorded a result (success or error) for the same
+// source_path — it must not overwrite the final state.
+func TestSetStageDoesNotResurrectFinishedItem(t *testing.T) {
+	db := openTestDB(t)
+
+	if _, err := db.MarkProcessing("/upload/a.pdf"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertPending(PendingItem{SourcePath: "/upload/a.pdf", DocType: "invoice"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.SetStage("/upload/a.pdf", "suggest", "stale update"); err != nil {
+		t.Fatal(err)
+	}
+
+	pending, err := db.PendingByStatus("pending")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].Stage != "" {
+		t.Fatalf("expected the finished item untouched by a late stage update, got %+v", pending)
 	}
 }

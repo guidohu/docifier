@@ -13,7 +13,7 @@ async function request(path, options) {
     }
     throw new Error(message)
   }
-  if (res.status === 204) return null
+  if (res.status === 204 || res.status === 202) return null
   return res.json()
 }
 
@@ -30,6 +30,10 @@ export function acceptPending(id, dir, filename) {
 
 export function rejectPending(id) {
   return request(`/api/pending/${id}/reject`, { method: 'POST' })
+}
+
+export function retryPending(id) {
+  return request(`/api/pending/${id}/retry`, { method: 'POST' })
 }
 
 export function fetchArchiveStatus() {

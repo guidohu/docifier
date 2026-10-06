@@ -16,12 +16,62 @@ func TestGenerateReturnsText(t *testing.T) {
 	defer srv.Close()
 
 	c := New(srv.URL)
-	got, err := c.Generate(context.Background(), "some-model", "prompt", nil, false)
+	got, err := c.Generate(context.Background(), "some-model", "prompt", nil, false, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got != "hello world" {
 		t.Errorf("got %q", got)
+	}
+}
+
+// TestGenerateReportsStreamedProgress guards the feature behind showing
+// "busy and making progress" in the review queue: a long generation is
+// requested with stream:true, and onProgress must be called as each chunk
+// arrives (not just once at the end), with an increasing token count.
+func TestGenerateReportsStreamedProgress(t *testing.T) {
+	var sawStream bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req generateRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		sawStream = req.Stream
+
+		chunks := []string{
+			`{"response":"hel","done":false}`,
+			`{"response":"lo ","done":false}`,
+			`{"response":"world","done":true,"done_reason":"stop","eval_count":3}`,
+		}
+		for _, c := range chunks {
+			w.Write([]byte(c + "\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL)
+	var progress []int
+	got, err := c.Generate(context.Background(), "some-model", "prompt", nil, false, func(tokens int) {
+		progress = append(progress, tokens)
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != "hello world" {
+		t.Errorf("got %q", got)
+	}
+	if !sawStream {
+		t.Error("expected the request to ask Ollama for a streamed response")
+	}
+	if len(progress) != 3 {
+		t.Fatalf("expected onProgress called once per chunk, got %v", progress)
+	}
+	for i, v := range progress {
+		if v != i+1 {
+			t.Errorf("expected increasing token counts, got %v", progress)
+			break
+		}
 	}
 }
 
@@ -38,7 +88,7 @@ func TestGenerateEmptyResponseIsADiagnosableError(t *testing.T) {
 	defer srv.Close()
 
 	c := New(srv.URL)
-	_, err := c.Generate(context.Background(), "qwen3-vl:4b", "prompt", [][]byte{{1, 2, 3}}, true)
+	_, err := c.Generate(context.Background(), "qwen3-vl:4b", "prompt", [][]byte{{1, 2, 3}}, true, nil)
 	if err == nil {
 		t.Fatal("expected an error for an empty model response, got nil")
 	}
@@ -63,7 +113,7 @@ func TestGenerateEmptyResponseOnLengthCutoffIsADiagnosableError(t *testing.T) {
 	defer srv.Close()
 
 	c := New(srv.URL)
-	_, err := c.Generate(context.Background(), "qwen3-vl:4b", "prompt", [][]byte{{1, 2, 3}}, false)
+	_, err := c.Generate(context.Background(), "qwen3-vl:4b", "prompt", [][]byte{{1, 2, 3}}, false, nil)
 	if err == nil {
 		t.Fatal("expected an error for an empty response on a length cutoff")
 	}
@@ -90,7 +140,7 @@ func TestGenerateSetsGenerousTokenBudget(t *testing.T) {
 	defer srv.Close()
 
 	c := New(srv.URL)
-	if _, err := c.Generate(context.Background(), "model", "prompt", nil, false); err != nil {
+	if _, err := c.Generate(context.Background(), "model", "prompt", nil, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if captured.Options.NumPredict < 2048 {
@@ -109,7 +159,7 @@ func TestGenerateHTTPErrorStatus(t *testing.T) {
 	defer srv.Close()
 
 	c := New(srv.URL)
-	_, err := c.Generate(context.Background(), "missing-model", "prompt", nil, false)
+	_, err := c.Generate(context.Background(), "missing-model", "prompt", nil, false, nil)
 	if err == nil || !strings.Contains(err.Error(), "model not found") {
 		t.Fatalf("expected error to surface the server's error body, got: %v", err)
 	}

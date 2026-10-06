@@ -37,8 +37,10 @@ Here is any text layer already embedded in the PDF, which may be empty or unreli
 ---`
 
 // Extract renders the document's pages and asks the vision model to read
-// and structure them.
-func Extract(ctx context.Context, client *ollama.Client, visionModel, path string, maxPages int, dpi float64) (*Document, [][]byte, error) {
+// and structure them. onProgress, if non-nil, is called with the number of
+// tokens generated so far as the (potentially minutes-long) model call
+// streams its response.
+func Extract(ctx context.Context, client *ollama.Client, visionModel, path string, maxPages int, dpi float64, onProgress func(tokens int)) (*Document, [][]byte, error) {
 	pages, err := pdfdoc.Extract(path, dpi, maxPages)
 	if err != nil {
 		return nil, nil, fmt.Errorf("render pdf: %w", err)
@@ -64,7 +66,7 @@ func Extract(ctx context.Context, client *ollama.Client, visionModel, path strin
 	// zero generated tokens instead of valid JSON. The prompt already
 	// demands JSON-only output, and cleanJSON strips the markdown fences
 	// models sometimes wrap it in regardless.
-	resp, err := client.Generate(ctx, visionModel, fullPrompt, images, false)
+	resp, err := client.Generate(ctx, visionModel, fullPrompt, images, false, onProgress)
 	if err != nil {
 		return nil, nil, fmt.Errorf("vision model: %w", err)
 	}

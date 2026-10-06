@@ -96,7 +96,9 @@ Respond with ONLY a JSON object (no markdown fences, no commentary):
 
 // Suggest builds a grounded prompt from retrieved neighbors and past
 // corrections, then asks the generation model for a destination.
-func Suggest(ctx context.Context, client *ollama.Client, model string, doc *extract.Document, docEmbedding []float32, neighbors []store.CatalogEntry, corrections []store.Correction, topKCorrections int) (*Suggestion, error) {
+// onProgress, if non-nil, is called with the number of tokens generated so
+// far as the model call streams its response.
+func Suggest(ctx context.Context, client *ollama.Client, model string, doc *extract.Document, docEmbedding []float32, neighbors []store.CatalogEntry, corrections []store.Correction, topKCorrections int, onProgress func(tokens int)) (*Suggestion, error) {
 	var examples strings.Builder
 	for _, n := range neighbors {
 		fmt.Fprintf(&examples, "- %s\n", strings.TrimPrefix(n.Dir+"/"+n.Filename, "/"))
@@ -116,7 +118,7 @@ func Suggest(ctx context.Context, client *ollama.Client, model string, doc *extr
 
 	prompt := fmt.Sprintf(promptTemplate, doc.DocType, doc.DocDate, doc.Summary, examples.String(), correctionBlock.String())
 
-	resp, err := client.Generate(ctx, model, prompt, nil, true)
+	resp, err := client.Generate(ctx, model, prompt, nil, true, onProgress)
 	if err != nil {
 		return nil, fmt.Errorf("suggestion model: %w", err)
 	}

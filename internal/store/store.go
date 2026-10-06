@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS pending (
 	status              TEXT NOT NULL DEFAULT 'pending',
 	error               TEXT,
 	error_stage         TEXT,
+	stage               TEXT,
+	stage_detail        TEXT,
 	created_at          DATETIME NOT NULL,
 	resolved_at         DATETIME
 );
@@ -95,6 +97,16 @@ func Open(path string) (*DB, error) {
 		!strings.Contains(err.Error(), "duplicate column") {
 		db.Close()
 		return nil, fmt.Errorf("migrate pending.error_stage: %w", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE pending ADD COLUMN stage TEXT`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column") {
+		db.Close()
+		return nil, fmt.Errorf("migrate pending.stage: %w", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE pending ADD COLUMN stage_detail TEXT`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column") {
+		db.Close()
+		return nil, fmt.Errorf("migrate pending.stage_detail: %w", err)
 	}
 
 	return &DB{db}, nil
@@ -174,7 +186,47 @@ type PendingItem struct {
 	Status            string
 	Error             string
 	ErrorStage        string // which pipeline stage failed: extract, embed, catalog, suggest
+	Stage             string // while Status == "processing": which stage is currently running
+	StageDetail       string // free-form progress within Stage, e.g. "140 tokens generated (12s)"
 	CreatedAt         time.Time
+}
+
+// MarkProcessing records that a file has been picked up and is actively
+// being worked on, before any slow model calls happen — so it shows up in
+// the review queue immediately instead of being invisible until the whole
+// pipeline (which can take anywhere from seconds to a couple of minutes on
+// CPU) finishes. A later InsertPending call for the same source_path
+// (success or error) overwrites this once real results exist.
+func (d *DB) MarkProcessing(sourcePath string) (int64, error) {
+	res, err := d.Exec(`
+		INSERT INTO pending (source_path, extracted_text, status, error, error_stage, stage, stage_detail, created_at)
+		VALUES (?, '', 'processing', '', '', '', '', ?)
+		ON CONFLICT(source_path) DO UPDATE SET
+			status='processing',
+			error='',
+			error_stage='',
+			stage='',
+			stage_detail='',
+			created_at=excluded.created_at,
+			resolved_at=NULL`,
+		sourcePath, time.Now().UTC())
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// SetStage records which pipeline stage a processing item is currently in,
+// plus free-form progress text within that stage (e.g. tokens generated so
+// far), so the review queue can show that the file is actively being
+// worked on rather than just "processing" with no further detail. It only
+// takes effect while the item is still in the "processing" status, so a
+// stray update racing with the pipeline's final result (success or error)
+// can't resurrect a finished item.
+func (d *DB) SetStage(sourcePath, stage, detail string) error {
+	_, err := d.Exec(`UPDATE pending SET stage = ?, stage_detail = ? WHERE source_path = ? AND status = 'processing'`,
+		stage, detail, sourcePath)
+	return err
 }
 
 func (d *DB) InsertPending(p PendingItem) (int64, error) {
@@ -184,8 +236,9 @@ func (d *DB) InsertPending(p PendingItem) (int64, error) {
 	}
 	res, err := d.Exec(`
 		INSERT INTO pending (source_path, extracted_text, doc_type, doc_date, summary,
-			suggested_dir, suggested_filename, rationale, confidence, thumbnail_png, status, error, error_stage, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			suggested_dir, suggested_filename, rationale, confidence, thumbnail_png, status, error, error_stage,
+			stage, stage_detail, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?)
 		ON CONFLICT(source_path) DO UPDATE SET
 			extracted_text=excluded.extracted_text,
 			doc_type=excluded.doc_type,
@@ -199,6 +252,8 @@ func (d *DB) InsertPending(p PendingItem) (int64, error) {
 			status=excluded.status,
 			error=excluded.error,
 			error_stage=excluded.error_stage,
+			stage='',
+			stage_detail='',
 			created_at=excluded.created_at,
 			resolved_at=NULL`,
 		p.SourcePath, p.ExtractedText, p.DocType, p.DocDate, p.Summary,
@@ -212,7 +267,8 @@ func (d *DB) InsertPending(p PendingItem) (int64, error) {
 func (d *DB) PendingByStatus(status string) ([]PendingItem, error) {
 	rows, err := d.Query(`
 		SELECT id, source_path, extracted_text, doc_type, doc_date, summary,
-			suggested_dir, suggested_filename, rationale, confidence, status, error, error_stage, created_at
+			suggested_dir, suggested_filename, rationale, confidence, status, error, error_stage,
+			stage, stage_detail, created_at
 		FROM pending WHERE status = ? ORDER BY created_at ASC`, status)
 	if err != nil {
 		return nil, err
@@ -222,17 +278,20 @@ func (d *DB) PendingByStatus(status string) ([]PendingItem, error) {
 	var out []PendingItem
 	for rows.Next() {
 		var p PendingItem
-		var docType, docDate, summary, dir, filename, rationale, errStr, errStage sql.NullString
+		var extractedText, docType, docDate, summary, dir, filename, rationale, errStr, errStage, stage, stageDetail sql.NullString
 		var confidence sql.NullFloat64
-		if err := rows.Scan(&p.ID, &p.SourcePath, &p.ExtractedText, &docType, &docDate, &summary,
-			&dir, &filename, &rationale, &confidence, &p.Status, &errStr, &errStage, &p.CreatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.SourcePath, &extractedText, &docType, &docDate, &summary,
+			&dir, &filename, &rationale, &confidence, &p.Status, &errStr, &errStage,
+			&stage, &stageDetail, &p.CreatedAt); err != nil {
 			return nil, err
 		}
+		p.ExtractedText = extractedText.String
 		p.DocType, p.DocDate, p.Summary = docType.String, docDate.String, summary.String
 		p.SuggestedDir, p.SuggestedFilename, p.Rationale = dir.String, filename.String, rationale.String
 		p.Confidence = confidence.Float64
 		p.Error = errStr.String
 		p.ErrorStage = errStage.String
+		p.Stage, p.StageDetail = stage.String, stageDetail.String
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -240,22 +299,26 @@ func (d *DB) PendingByStatus(status string) ([]PendingItem, error) {
 
 func (d *DB) PendingByID(id int64) (*PendingItem, error) {
 	var p PendingItem
-	var docType, docDate, summary, dir, filename, rationale, errStr, errStage sql.NullString
+	var extractedText, docType, docDate, summary, dir, filename, rationale, errStr, errStage, stage, stageDetail sql.NullString
 	var confidence sql.NullFloat64
 	err := d.QueryRow(`
 		SELECT id, source_path, extracted_text, doc_type, doc_date, summary,
-			suggested_dir, suggested_filename, rationale, confidence, status, error, error_stage, created_at
+			suggested_dir, suggested_filename, rationale, confidence, status, error, error_stage,
+			stage, stage_detail, created_at
 		FROM pending WHERE id = ?`, id).Scan(
-		&p.ID, &p.SourcePath, &p.ExtractedText, &docType, &docDate, &summary,
-		&dir, &filename, &rationale, &confidence, &p.Status, &errStr, &errStage, &p.CreatedAt)
+		&p.ID, &p.SourcePath, &extractedText, &docType, &docDate, &summary,
+		&dir, &filename, &rationale, &confidence, &p.Status, &errStr, &errStage,
+		&stage, &stageDetail, &p.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
+	p.ExtractedText = extractedText.String
 	p.DocType, p.DocDate, p.Summary = docType.String, docDate.String, summary.String
 	p.SuggestedDir, p.SuggestedFilename, p.Rationale = dir.String, filename.String, rationale.String
 	p.Confidence = confidence.Float64
 	p.Error = errStr.String
 	p.ErrorStage = errStage.String
+	p.Stage, p.StageDetail = stage.String, stageDetail.String
 	return &p, nil
 }
 

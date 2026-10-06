@@ -2,13 +2,16 @@ package review
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"docifier/internal/app"
 	"docifier/internal/store"
@@ -64,6 +67,63 @@ func TestHandleAPIPendingListsByStatus(t *testing.T) {
 	}
 	if len(got.Errored) != 1 || got.Errored[0].Error != "boom" {
 		t.Errorf("unexpected errored: %+v", got.Errored)
+	}
+}
+
+// TestHandleAPIPendingIncludesProcessing guards the fix for files not
+// appearing "immediately": a file picked up by the watcher is visible in
+// the queue the instant MarkProcessing runs, not only once the (possibly
+// minutes-long) pipeline finishes.
+func TestHandleAPIPendingIncludesProcessing(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	if _, err := srv.App.DB.MarkProcessing("/upload/c.pdf"); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/pending", nil)
+	srv.Handler().ServeHTTP(rec, req)
+
+	var got pendingListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Processing) != 1 || got.Processing[0].SourcePath != "/upload/c.pdf" {
+		t.Errorf("unexpected processing: %+v", got.Processing)
+	}
+	if len(got.Pending) != 0 || len(got.Errored) != 0 {
+		t.Errorf("expected a processing-only item to not also appear in pending/errored: %+v", got)
+	}
+}
+
+// TestHandleAPIPendingSurfacesStageProgress guards the "busy and making
+// progress" feature end-to-end through the API the frontend polls: a
+// processing item's current stage and in-stage detail must be visible,
+// not just a bare "processing" status.
+func TestHandleAPIPendingSurfacesStageProgress(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	if _, err := srv.App.DB.MarkProcessing("/upload/c.pdf"); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.App.DB.SetStage("/upload/c.pdf", "extract", "140 tokens generated (12s)"); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/pending", nil)
+	srv.Handler().ServeHTTP(rec, req)
+
+	var got pendingListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Processing) != 1 {
+		t.Fatalf("expected 1 processing item, got %+v", got.Processing)
+	}
+	if got.Processing[0].Stage != "extract" || got.Processing[0].StageDetail != "140 tokens generated (12s)" {
+		t.Errorf("unexpected stage/detail: %+v", got.Processing[0])
 	}
 }
 
@@ -173,6 +233,108 @@ func TestHandleAPIReject(t *testing.T) {
 	}
 	if item.Status != "rejected" {
 		t.Errorf("expected status rejected, got %q", item.Status)
+	}
+}
+
+func TestHandleAPIRetryTriggersReprocessing(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	src := filepath.Join(t.TempDir(), "scan.pdf")
+	if err := os.WriteFile(src, []byte("%PDF-1.4"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id, err := srv.App.DB.InsertPending(store.PendingItem{SourcePath: src, Error: "boom", ErrorStage: "extract"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reprocessed := make(chan string, 1)
+	srv.App.SetHandler(func(ctx context.Context, path string) { reprocessed <- path })
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/pending/"+itoa(id)+"/retry", nil)
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	select {
+	case got := <-reprocessed:
+		if got != src {
+			t.Errorf("got %s, want %s", got, src)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected retry to trigger reprocessing of the source file")
+	}
+}
+
+func TestHandleAPIRetryFailsWhenSourceFileGone(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	id, err := srv.App.DB.InsertPending(store.PendingItem{
+		SourcePath: filepath.Join(t.TempDir(), "gone.pdf"), Error: "boom",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	called := make(chan string, 1)
+	srv.App.SetHandler(func(ctx context.Context, path string) { called <- path })
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/pending/"+itoa(id)+"/retry", nil)
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for a missing source file, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	select {
+	case p := <-called:
+		t.Fatalf("should not have triggered reprocessing of a missing file, got %s", p)
+	case <-time.After(300 * time.Millisecond):
+		// expected
+	}
+}
+
+func TestHandleAPIRetryNotFound(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/pending/999/retry", nil)
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rec.Code)
+	}
+}
+
+func TestPendingDTOIncludesErrorStageAndCreatedAt(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	if _, err := srv.App.DB.InsertPending(store.PendingItem{
+		SourcePath: "/upload/a.pdf", Error: "ollama returned an empty response", ErrorStage: "extract",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/pending", nil)
+	srv.Handler().ServeHTTP(rec, req)
+
+	var got pendingListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Errored) != 1 {
+		t.Fatalf("expected 1 errored item, got %+v", got.Errored)
+	}
+	if got.Errored[0].ErrorStage != "extract" {
+		t.Errorf("expected errorStage %q, got %q", "extract", got.Errored[0].ErrorStage)
+	}
+	if got.Errored[0].CreatedAt == "" {
+		t.Error("expected a non-empty createdAt")
 	}
 }
 
