@@ -57,14 +57,16 @@ confirm or change the models) before anything else is reachable.
 - [Ollama](https://ollama.com) running locally, with the models pulled:
 
   ```sh
-  ollama pull qwen3-vl:4b
+  ollama pull qwen2.5:1.5b
   ollama pull embeddinggemma
   ```
 
-  Qwen3-VL 4B is a ~3.3GB download; `qwen3-vl:8b` (6.1GB) scores a little
-  higher on document/OCR benchmarks if you have the headroom (pass
-  `-vision-model qwen3-vl:8b`), and `qwen3-vl:2b` is a lighter, faster —
-  but untested by us — fallback for tight hardware.
+  OCR is handled separately by a dedicated sidecar (see `/ocrservice`), so
+  this model's only job is proposing a filename from a few similar,
+  already-filed examples — a small instruct model like `qwen2.5:1.5b` is
+  plenty and keeps memory use low; no vision capability is needed. A
+  bigger model (e.g. `qwen2.5:7b`) can still be used if you have the
+  headroom, but won't meaningfully improve this small a task.
 
 ## Run with Docker Compose (recommended)
 
@@ -138,10 +140,10 @@ in another for hot-reloading UI development against the real API.
 | `-archive-dir` | *(none)* | Root of your existing, already-organized archive — seeds Settings on first run |
 | `-db` | `docifier.db` | SQLite catalog/state database path |
 | `-ollama-host` | `http://localhost:11434` | Local Ollama server — seeds Settings on first run |
-| `-vision-model` | `qwen3-vl:4b` | Model used for reading + suggesting — seeds Settings on first run |
+| `-vision-model` | `qwen2.5:1.5b` | Model used for filename suggestions — seeds Settings on first run |
 | `-embed-model` | `embeddinggemma` | Model used for retrieval embeddings — seeds Settings on first run |
 | `-http-addr` | `:8787` | Review UI address |
-| `-max-pages` | `3` | Pages per document sent to the vision model |
+| `-max-pages` | `3` | Pages per document rendered for OCR |
 | `-render-dpi` | `150` | DPI used when rendering pages to images |
 | `-top-k` | `8` | Similar archived documents retrieved as grounding |
 | `-top-k-corrections` | `3` | Similar past corrections included as few-shot examples |

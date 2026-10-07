@@ -36,6 +36,10 @@ export function retryPending(id) {
   return request(`/api/pending/${id}/retry`, { method: 'POST' })
 }
 
+export function pendingFileUrl(id) {
+  return `/api/pending/${id}/file`
+}
+
 export function fetchArchiveStatus() {
   return request('/api/archive/status')
 }
@@ -66,4 +70,15 @@ export function fetchOllamaModels() {
 export function browse(path) {
   const qs = path ? `?path=${encodeURIComponent(path)}` : ''
   return request(`/api/browse${qs}`)
+}
+
+export function browseArchive(path) {
+  const qs = path ? `?path=${encodeURIComponent(path)}` : ''
+  return request(`/api/archive/browse${qs}`)
+}
+
+export function archiveFileUrl(path, { download = false } = {}) {
+  const qs = new URLSearchParams({ path })
+  if (download) qs.set('download', '1')
+  return `/api/archive/file?${qs.toString()}`
 }

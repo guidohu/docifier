@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"docifier/internal/ocr"
 	"docifier/internal/ollama"
 	"docifier/internal/store"
 )
@@ -24,20 +25,21 @@ func TestStartGuardsAgainstConcurrentRuns(t *testing.T) {
 	tr.status.Running = true
 	tr.mu.Unlock()
 
-	if started := tr.Start(nil, nil, "", ""); started {
+	if started := tr.Start(nil, nil, nil, "", 0, 0, ""); started {
 		t.Fatal("expected Start to refuse a second concurrent run")
 	}
 }
 
 func TestStartOnEmptyArchiveFinishesCleanly(t *testing.T) {
 	db := openTestDB(t)
-	// No archive files means Sync never needs to call Ollama, so an
-	// unreachable client is fine here.
+	// No archive files means Sync never needs to call Ollama or OCR, so
+	// unreachable clients are fine here.
 	client := ollama.New("http://127.0.0.1:1")
+	ocrClient := ocr.New("http://127.0.0.1:1")
 	archiveRoot := t.TempDir()
 
 	tr := &Tracker{}
-	if started := tr.Start(db, client, "embed-model", archiveRoot); !started {
+	if started := tr.Start(db, client, ocrClient, "embed-model", 3, 150, archiveRoot); !started {
 		t.Fatal("expected Start to begin a run")
 	}
 

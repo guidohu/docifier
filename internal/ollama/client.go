@@ -21,7 +21,7 @@ type Client struct {
 }
 
 // A generous ceiling: on CPU-only hardware a vision model can run well
-// under 15 tokens/sec, and with NumPredict allowing up to defaultNumPredict
+// under 15 tokens/sec, and with NumPredict allowing up to DefaultNumPredict
 // output tokens plus non-trivial image-prefill time, generation alone can
 // take several minutes. http.Client's Timeout covers the whole round trip
 // (including streaming the body to completion), not just connecting, so
@@ -35,27 +35,41 @@ func New(baseURL string) *Client {
 	}
 }
 
-// Ollama's own defaults here are tuned for short chat replies, not a JSON
-// object containing a full-page document transcription plus page images
-// (which themselves consume a non-trivial number of context tokens). Too
-// small a budget on either axis makes generation stop early on a length
-// cutoff, which — confirmed in practice — comes back as an empty
-// "response" field rather than a truncated one, losing the output entirely.
+// The callers (suggest.Analyze's date/summary extraction and
+// suggest.Suggest's filename generation) send a modest text prompt — up to
+// a couple thousand characters of OCR text, or a summary plus a handful of
+// archive paths — and expect a short JSON object back, nowhere near what
+// the old classification call needed (a full-page document transcription
+// plus page images). Keep the budget small: a
+// large num_ctx allocates a proportionally large KV cache up front
+// (observed: ~2.3GiB at num_ctx=16384 for a 4B model), which is enough on
+// its own to get the whole process OOM-killed on a memory-constrained
+// host well before generation even starts.
 const (
-	defaultNumPredict = 4096  // generation ceiling; plenty for one JSON object
-	defaultNumCtx     = 16384 // prompt + up to a few page images + the above
+	// DefaultNumPredict is exported so callers streaming a Generate call can
+	// turn the token count their onProgress callback receives into a rough
+	// completion fraction (tokens / DefaultNumPredict) for a progress bar —
+	// an approximation of generation effort, not a measurement of how much
+	// of the input document has been read.
+	DefaultNumPredict = 512  // generation ceiling; plenty for one small JSON object
+	defaultNumCtx     = 4096 // prompt (~2k chars of German OCR text is ~1k tokens) + the above
 )
 
-type generateRequest struct {
-	Model   string   `json:"model"`
-	Prompt  string   `json:"prompt"`
+type chatMessage struct {
+	Role    string   `json:"role"`
+	Content string   `json:"content"`
 	Images  []string `json:"images,omitempty"`
-	Stream  bool     `json:"stream"`
-	Format  string   `json:"format,omitempty"`
+}
+
+type chatRequest struct {
+	Messages []chatMessage `json:"messages"`
+	Model    string        `json:"model"`
+	Stream   bool          `json:"stream"`
+	Format   string        `json:"format,omitempty"`
 	// Think disables "thinking" output for models that support it (e.g. the
 	// qwen3 family). Without this, a reasoning-capable model can spend its
 	// entire NumPredict budget on hidden chain-of-thought and hit the length
-	// cutoff before emitting any of the actual "response" text, which is
+	// cutoff before emitting any of the actual response text, which is
 	// exactly what produces the empty-response failure handled below — we
 	// want the token budget spent on the extraction/suggestion output, not
 	// on deliberation.
@@ -67,38 +81,51 @@ type generateRequest struct {
 	} `json:"options"`
 }
 
-type generateResponse struct {
-	Response   string `json:"response"`
-	Thinking   string `json:"thinking"`
+type chatResponse struct {
+	Message struct {
+		Content  string `json:"content"`
+		Thinking string `json:"thinking"`
+	} `json:"message"`
 	Done       bool   `json:"done"`
 	DoneReason string `json:"done_reason"`
 	EvalCount  int    `json:"eval_count"`
 }
 
-// Generate calls /api/generate with an optional set of page images and
-// returns the raw text response. If jsonMode is true, Ollama is asked to
-// constrain output to a valid JSON object.
+// Generate calls /api/chat with an optional set of page images and returns
+// the raw text response. If jsonMode is true, Ollama is asked to constrain
+// output to a valid JSON object.
+//
+// /api/chat rather than the older /api/generate: on reasoning-capable
+// models (the qwen3 family, used here as the vision/text model), /api/
+// generate applies its chat template with think disabled in a way that
+// never emits the token Ollama's JSON-format masking waits for, so the
+// response comes back completely empty (eval_count=0) even though the
+// request is otherwise identical — a known Ollama bug specific to that
+// endpoint. /api/chat's own templating doesn't hit it.
 //
 // The request streams rather than waiting for one complete-response body:
 // a vision-model call here can run for minutes on CPU, and streaming is
-// what lets onProgress (if non-nil) report tokens generated so far, called
-// once per chunk received. onProgress may be nil when the caller has
-// nothing to report it to.
-func (c *Client) Generate(ctx context.Context, model, prompt string, images [][]byte, jsonMode bool, onProgress func(tokens int)) (string, error) {
-	req := generateRequest{
-		Model:  model,
-		Prompt: prompt,
-		Stream: true,
-		Think:  false,
+// what lets onProgress (if non-nil) report tokens generated so far plus the
+// response text accumulated up to that point, called once per chunk
+// received — enough for a caller to show the output being written live.
+// onProgress may be nil when the caller has nothing to report it to.
+func (c *Client) Generate(ctx context.Context, model, prompt string, images [][]byte, jsonMode bool, onProgress func(tokens int, textSoFar string)) (string, error) {
+	msg := chatMessage{Role: "user", Content: prompt}
+	for _, img := range images {
+		msg.Images = append(msg.Images, base64.StdEncoding.EncodeToString(img))
+	}
+
+	req := chatRequest{
+		Messages: []chatMessage{msg},
+		Model:    model,
+		Stream:   true,
+		Think:    false,
 	}
 	if jsonMode {
 		req.Format = "json"
 	}
-	for _, img := range images {
-		req.Images = append(req.Images, base64.StdEncoding.EncodeToString(img))
-	}
 	req.Options.Temperature = 0
-	req.Options.NumPredict = defaultNumPredict
+	req.Options.NumPredict = DefaultNumPredict
 	req.Options.NumCtx = defaultNumCtx
 
 	body, err := json.Marshal(req)
@@ -106,7 +133,7 @@ func (c *Client) Generate(ctx context.Context, model, prompt string, images [][]
 		return "", fmt.Errorf("marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/generate", bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/chat", bytes.NewReader(body))
 	if err != nil {
 		return "", fmt.Errorf("build request: %w", err)
 	}
@@ -125,7 +152,7 @@ func (c *Client) Generate(ctx context.Context, model, prompt string, images [][]
 
 	var text strings.Builder
 	var thinking strings.Builder
-	var final generateResponse
+	var final chatResponse
 	tokens := 0
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -135,15 +162,15 @@ func (c *Client) Generate(ctx context.Context, model, prompt string, images [][]
 		if len(line) == 0 {
 			continue
 		}
-		var chunk generateResponse
+		var chunk chatResponse
 		if err := json.Unmarshal(line, &chunk); err != nil {
 			return "", fmt.Errorf("decode streamed response: %w", err)
 		}
-		text.WriteString(chunk.Response)
-		thinking.WriteString(chunk.Thinking)
+		text.WriteString(chunk.Message.Content)
+		thinking.WriteString(chunk.Message.Thinking)
 		tokens++
 		if onProgress != nil {
-			onProgress(tokens)
+			onProgress(tokens, text.String())
 		}
 		if chunk.Done {
 			final = chunk

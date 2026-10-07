@@ -107,7 +107,7 @@ func TestHandleAPIPendingSurfacesStageProgress(t *testing.T) {
 	if _, err := srv.App.DB.MarkProcessing("/upload/c.pdf"); err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.App.DB.SetStage("/upload/c.pdf", "extract", "140 tokens generated (12s)"); err != nil {
+	if err := srv.App.DB.SetStage("/upload/c.pdf", "extract", "140 tokens generated (12s)", 0.34, `{"full_text": "Dear...`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -124,6 +124,12 @@ func TestHandleAPIPendingSurfacesStageProgress(t *testing.T) {
 	}
 	if got.Processing[0].Stage != "extract" || got.Processing[0].StageDetail != "140 tokens generated (12s)" {
 		t.Errorf("unexpected stage/detail: %+v", got.Processing[0])
+	}
+	if got.Processing[0].StageProgress != 0.34 {
+		t.Errorf("expected stageProgress 0.34, got %v", got.Processing[0].StageProgress)
+	}
+	if got.Processing[0].StageOutput != `{"full_text": "Dear...` {
+		t.Errorf("expected the live stageOutput, got %q", got.Processing[0].StageOutput)
 	}
 }
 
@@ -175,6 +181,50 @@ func TestHandleAPIAcceptMovesFileAndRecordsCorrection(t *testing.T) {
 	}
 	if item.Status != "accepted" {
 		t.Errorf("expected status accepted, got %q", item.Status)
+	}
+}
+
+func TestHandleAPIPendingFileServesSourcePDF(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	src := filepath.Join(t.TempDir(), "scan.pdf")
+	if err := os.WriteFile(src, []byte("%PDF-1.4 fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id, err := srv.App.DB.InsertPending(store.PendingItem{SourcePath: src})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/api/pending/"+itoa(id)+"/file", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != "%PDF-1.4 fake" {
+		t.Errorf("unexpected body %q", rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/pdf" {
+		t.Errorf("content-type = %q, want application/pdf", ct)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "inline") {
+		t.Errorf("content-disposition = %q, want inline", cd)
+	}
+}
+
+func TestHandleAPIPendingFileNotFound(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	id, err := srv.App.DB.InsertPending(store.PendingItem{SourcePath: filepath.Join(t.TempDir(), "gone.pdf")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/pending/999/file", "/api/pending/" + itoa(id) + "/file"} {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != 404 {
+			t.Errorf("%s: status = %d, want 404", path, rec.Code)
+		}
 	}
 }
 
@@ -266,6 +316,104 @@ func TestHandleAPIRetryTriggersReprocessing(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("expected retry to trigger reprocessing of the source file")
+	}
+}
+
+func TestHandleAPIRetryReprocessesPendingSuggestion(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	src := filepath.Join(t.TempDir(), "scan.pdf")
+	if err := os.WriteFile(src, []byte("%PDF-1.4"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id, err := srv.App.DB.InsertPending(store.PendingItem{SourcePath: src, DocType: "invoice", SuggestedDir: "Wrong"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reprocessed := make(chan string, 2)
+	srv.App.SetHandler(func(ctx context.Context, path string) { reprocessed <- path })
+
+	post := func() int {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/api/pending/"+itoa(id)+"/retry", nil))
+		return rec.Code
+	}
+	if code := post(); code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", code)
+	}
+	select {
+	case <-reprocessed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected reprocessing to start")
+	}
+
+	// The row is already "processing" by the time the response returns...
+	item, err := srv.App.DB.PendingByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.Status != "processing" {
+		t.Errorf("status = %q, want processing", item.Status)
+	}
+	// ...so a second click while it runs is rejected instead of racing.
+	if code := post(); code != http.StatusConflict {
+		t.Errorf("second retry status = %d, want 409", code)
+	}
+	select {
+	case <-reprocessed:
+		t.Error("second retry must not start another run")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestRejectedItemsListedAndReprocessable(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	src := filepath.Join(t.TempDir(), "scan.pdf")
+	if err := os.WriteFile(src, []byte("%PDF-1.4"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id, err := srv.App.DB.InsertPending(store.PendingItem{SourcePath: src, DocType: "invoice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/api/pending/"+itoa(id)+"/reject", nil))
+	if rec.Code != 204 {
+		t.Fatalf("reject status = %d", rec.Code)
+	}
+
+	list := func() pendingListResponse {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/api/pending", nil))
+		var got pendingListResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	got := list()
+	if len(got.Pending) != 0 || len(got.Rejected) != 1 || got.Rejected[0].ID != id {
+		t.Fatalf("expected the item under rejected only, got %+v", got)
+	}
+
+	reprocessed := make(chan string, 1)
+	srv.App.SetHandler(func(ctx context.Context, path string) { reprocessed <- path })
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/api/pending/"+itoa(id)+"/retry", nil))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("retry status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	select {
+	case <-reprocessed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected reprocessing to start")
+	}
+	got = list()
+	if len(got.Rejected) != 0 || len(got.Processing) != 1 {
+		t.Errorf("expected the item to move from rejected to processing, got %+v", got)
 	}
 }
 

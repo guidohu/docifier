@@ -140,6 +140,32 @@ func TestUpdatePersistsAndRebuildsClientOnHostChange(t *testing.T) {
 	}
 }
 
+func TestUpdatePersistsAndRebuildsOCRClientOnHostChange(t *testing.T) {
+	db := openTestDB(t)
+	a, err := New(db, Bootstrap{OCRHost: "http://original:8000"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.OCRClient().BaseURL != "http://original:8000" {
+		t.Fatalf("unexpected initial OCR client host: %s", a.OCRClient().BaseURL)
+	}
+
+	if err := a.Update(store.Settings{OCRHost: "http://updated:8000"}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if got := a.OCRClient().BaseURL; got != "http://updated:8000" {
+		t.Errorf("expected OCR client rebuilt with new host, got %s", got)
+	}
+
+	persisted, err := db.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.OCRHost != "http://updated:8000" {
+		t.Errorf("expected update to persist, got %+v", persisted)
+	}
+}
+
 func TestWatcherRestartsOnUploadDirChange(t *testing.T) {
 	db := openTestDB(t)
 	a, err := New(db, Bootstrap{})

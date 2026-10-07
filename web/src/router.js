@@ -6,7 +6,7 @@ import SettingsPage from './views/SettingsPage.vue'
 export default createRouter({
   history: createWebHistory(),
   routes: [
-    { path: '/', name: 'queue', component: ReviewQueue },
+    { path: '/', name: 'queue', component: ReviewQueue, meta: { wide: true } },
     { path: '/archive', name: 'archive', component: ArchivePage },
     { path: '/settings', name: 'settings', component: SettingsPage },
   ],

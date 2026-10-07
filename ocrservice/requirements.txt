@@ -1,0 +1,10 @@
+fastapi==0.115.*
+uvicorn[standard]==0.32.*
+python-multipart==0.0.*
+pillow>=10.2.0,<11.0.0
+surya-ocr==0.17.*
+requests
+# surya-ocr 0.17.x's model config classes (e.g. SuryaDecoderConfig) don't
+# yet support transformers 5.x's config attribute changes (AttributeError:
+# 'SuryaDecoderConfig' object has no attribute 'pad_token_id').
+transformers<5.0

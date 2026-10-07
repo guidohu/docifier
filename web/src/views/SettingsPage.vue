@@ -8,6 +8,7 @@ const form = reactive({
   uploadDir: '',
   archiveDir: '',
   ollamaHost: '',
+  ocrHost: '',
   visionModel: '',
   embedModel: '',
 })
@@ -24,6 +25,7 @@ function loadForm() {
   form.uploadDir = settingsState.uploadDir
   form.archiveDir = settingsState.archiveDir
   form.ollamaHost = settingsState.ollamaHost
+  form.ocrHost = settingsState.ocrHost
   form.visionModel = settingsState.visionModel
   form.embedModel = settingsState.embedModel
 }
@@ -99,9 +101,15 @@ onMounted(async () => {
       </div>
 
       <div class="field">
-        <label for="vision-model">Vision model</label>
-        <p class="hint">Reads and understands each scanned document.</p>
-        <input id="vision-model" v-model="form.visionModel" type="text" list="vision-models" placeholder="qwen3-vl:4b" />
+        <label for="ocr-host">OCR service</label>
+        <p class="hint">The docifier-ocr sidecar that reads text off each scanned page.</p>
+        <input id="ocr-host" v-model="form.ocrHost" type="text" placeholder="http://localhost:8000" />
+      </div>
+
+      <div class="field">
+        <label for="vision-model">Suggestion model</label>
+        <p class="hint">Proposes a filename for each new document, grounded in similar documents already filed. OCR is handled separately, so no vision capability is needed here — a small instruct model works well and keeps memory use low.</p>
+        <input id="vision-model" v-model="form.visionModel" type="text" list="vision-models" placeholder="qwen2.5:1.5b" />
         <datalist id="vision-models">
           <option v-for="m in models" :key="m" :value="m" />
         </datalist>

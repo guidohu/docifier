@@ -1,97 +1,106 @@
-// Package extract turns a scanned PDF into structured, searchable content
-// using a local vision-capable LLM (no separate OCR engine needed).
+// Package extract turns a scanned PDF into searchable text: a dedicated
+// OCR engine reads each page's text. There is no LLM involved — not for
+// OCR (a vision model reading a rendered page image is slower, costlier,
+// and less reliable than a dedicated OCR model), and not for classifying
+// the result either, since that's one more LLM call that can fail or get
+// OOM-killed for every single document. Document type is borrowed from the
+// most similar already-filed document (see suggest.GuessDocType); date and
+// summary come from one short text-only model call (see suggest.Analyze),
+// with cheap heuristics from the text itself (GuessDocDate, Preview) as the
+// fallback when that call fails.
 package extract
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
-	"docifier/internal/ollama"
+	"docifier/internal/ocr"
 	"docifier/internal/pdfdoc"
 )
 
+// Document bundles a document's extracted text with its metadata, none of
+// it from a page-image model: DocType is a best-effort guess (see
+// suggest.GuessDocType), DocDate and Summary come from suggest.Analyze or,
+// failing that, GuessDocDate and Preview.
 type Document struct {
-	DocType  string `json:"document_type"`
-	DocDate  string `json:"document_date"`
-	Summary  string `json:"summary"`
-	FullText string `json:"full_text"`
-	Language string `json:"language"`
+	DocType  string
+	DocDate  string
+	Summary  string
+	FullText string
 }
 
-const prompt = `You are reading a scanned document (shown below as page images) for a personal filing system.
+// minEmbeddedTextLen is the length above which a page's PDF-embedded text
+// layer is trusted outright instead of running it through the OCR sidecar:
+// a short non-empty string is usually noise (a page number, a stray
+// watermark glyph) rather than a real text layer, since pure scans
+// sometimes carry a handful of embedded glyphs despite having no real
+// digital text.
+const minEmbeddedTextLen = 20
 
-Transcribe and understand it, then respond with ONLY a JSON object (no markdown fences, no commentary) with exactly these fields:
-{
-  "document_type": "short category, e.g. invoice, bank statement, medical report, contract, letter, receipt, insurance, tax, warranty, other",
-  "document_date": "the document's own date in YYYY-MM-DD if determinable, else empty string",
-  "summary": "one or two sentences: sender/issuer, recipient if relevant, and what it's about",
-  "full_text": "a faithful plain-text transcription of the document's content, as complete as practical",
-  "language": "ISO 639-1 code of the document's language, e.g. en, de, fr"
-}
-
-Here is any text layer already embedded in the PDF, which may be empty or unreliable — use it as a hint only, trust the images:
----
-%s
----`
-
-// Extract renders the document's pages and asks the vision model to read
-// and structure them. onProgress, if non-nil, is called with the number of
-// tokens generated so far as the (potentially minutes-long) model call
-// streams its response.
-func Extract(ctx context.Context, client *ollama.Client, visionModel, path string, maxPages int, dpi float64, onProgress func(tokens int)) (*Document, [][]byte, error) {
+// ExtractText renders the document's pages and returns each page's text —
+// trusting the PDF's own embedded text layer where it looks substantial,
+// otherwise running the rendered page image through the OCR sidecar — plus
+// the rendered page images themselves.
+func ExtractText(ctx context.Context, ocrClient *ocr.Client, path string, maxPages int, dpi float64) (string, [][]byte, error) {
 	pages, err := pdfdoc.Extract(path, dpi, maxPages)
 	if err != nil {
-		return nil, nil, fmt.Errorf("render pdf: %w", err)
+		return "", nil, fmt.Errorf("render pdf: %w", err)
 	}
 	if len(pages) == 0 {
-		return nil, nil, fmt.Errorf("pdf has no pages")
+		return "", nil, fmt.Errorf("pdf has no pages")
 	}
 
-	var textHint strings.Builder
+	var fullText strings.Builder
 	images := make([][]byte, 0, len(pages))
 	for _, p := range pages {
 		images = append(images, p.PNG)
-		if strings.TrimSpace(p.Text) != "" {
-			textHint.WriteString(p.Text)
-			textHint.WriteString("\n")
+
+		text := strings.TrimSpace(p.Text)
+		if len(text) < minEmbeddedTextLen {
+			ocrText, err := ocrClient.Recognize(ctx, p.PNG)
+			if err != nil {
+				return "", nil, fmt.Errorf("ocr page %d: %w", p.Number, err)
+			}
+			text = strings.TrimSpace(ocrText)
+		}
+		if text != "" {
+			fullText.WriteString(text)
+			fullText.WriteString("\n\n")
 		}
 	}
 
-	fullPrompt := fmt.Sprintf(prompt, textHint.String())
-
-	// jsonMode (Ollama's grammar-constrained decoding) is deliberately off
-	// here: combined with image input, some vision models terminate with
-	// zero generated tokens instead of valid JSON. The prompt already
-	// demands JSON-only output, and cleanJSON strips the markdown fences
-	// models sometimes wrap it in regardless.
-	resp, err := client.Generate(ctx, visionModel, fullPrompt, images, false, onProgress)
-	if err != nil {
-		return nil, nil, fmt.Errorf("vision model: %w", err)
-	}
-
-	var doc Document
-	if err := json.Unmarshal([]byte(cleanJSON(resp)), &doc); err != nil {
-		return nil, nil, fmt.Errorf("parse vision model output as JSON: %w (raw: %s)", err, truncate(resp, 500))
-	}
-
-	return &doc, images, nil
+	return strings.TrimSpace(fullText.String()), images, nil
 }
 
-// cleanJSON strips markdown code fences some models wrap JSON in, despite
-// being asked not to.
-func cleanJSON(s string) string {
-	s = strings.TrimSpace(s)
-	s = strings.TrimPrefix(s, "```json")
-	s = strings.TrimPrefix(s, "```")
-	s = strings.TrimSuffix(s, "```")
-	return strings.TrimSpace(s)
+var (
+	isoDateRe    = regexp.MustCompile(`\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b`)
+	dottedDateRe = regexp.MustCompile(`\b(0[1-9]|[12]\d|3[01])\.(0[1-9]|1[0-2])\.(20\d{2})\b`)
+)
+
+// GuessDocDate does a best-effort, LLM-free scan of OCR'd text for the
+// document's own date: the first ISO-style (YYYY-MM-DD) date if there is
+// one, else the first German-style (DD.MM.YYYY) date, else "". It's a
+// heuristic, not a classifier — good enough for display and for grouping
+// by rough recency, not guaranteed correct.
+func GuessDocDate(text string) string {
+	if m := isoDateRe.FindStringSubmatch(text); m != nil {
+		return m[1] + "-" + m[2] + "-" + m[3]
+	}
+	if m := dottedDateRe.FindStringSubmatch(text); m != nil {
+		return m[3] + "-" + m[2] + "-" + m[1]
+	}
+	return ""
 }
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
+// Preview returns a short, cheap stand-in for a document summary: just the
+// start of the OCR'd text with whitespace collapsed, not anything
+// generated. Returns "" for empty input.
+func Preview(text string, maxLen int) string {
+	collapsed := strings.Join(strings.Fields(text), " ")
+	if len(collapsed) <= maxLen {
+		return collapsed
 	}
-	return s[:n] + "..."
+	return strings.TrimSpace(collapsed[:maxLen]) + "…"
 }

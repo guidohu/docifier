@@ -60,6 +60,47 @@ func TestMoveFileSameFilesystem(t *testing.T) {
 	}
 }
 
+func TestCleanRelPath(t *testing.T) {
+	cases := map[string]string{
+		"":              "",
+		"/":             "",
+		"Finance":       "Finance",
+		"/Finance":      "Finance",
+		"Finance/2026":  "Finance/2026",
+		"../../etc":     "etc",
+		"Finance/../..": "",
+	}
+	for in, want := range cases {
+		if got := cleanRelPath(in); got != want {
+			t.Errorf("cleanRelPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestDirStats(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.pdf"), []byte("1234"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sub", "b.pdf"), []byte("123"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	count, size, err := dirStats(dir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if count != 2 {
+		t.Errorf("got count %d want 2", count)
+	}
+	if size != 7 {
+		t.Errorf("got size %d want 7", size)
+	}
+}
+
 func TestParseID(t *testing.T) {
 	id, err := parseID("42")
 	if err != nil {

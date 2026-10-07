@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { fetchArchiveStatus, triggerArchiveSync } from '../api.js'
+import ArchiveBrowser from '../components/ArchiveBrowser.vue'
 
 const status = ref(null)
 const loading = ref(true)
@@ -92,6 +93,10 @@ onUnmounted(() => timer && clearInterval(timer))
       path and name as the training signal for future suggestions. Run it again any time
       you've added or reorganized files directly in the archive outside of this app.
     </p>
+
+    <h2 class="section-title">Browse archive</h2>
+    <ArchiveBrowser v-if="status?.archiveDir" />
+    <p v-else-if="!loading" class="footnote">Set an archive folder in Settings to browse it here.</p>
   </div>
 </template>
 
@@ -189,5 +194,10 @@ onUnmounted(() => timer && clearInterval(timer))
   font-size: 0.82rem;
   max-width: 64ch;
   margin-top: 1.5rem;
+}
+
+.section-title {
+  font-size: 1.1rem;
+  margin: 2rem 0 0.9rem;
 }
 </style>

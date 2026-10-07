@@ -11,7 +11,7 @@ import (
 
 func TestGenerateReturnsText(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"response":"hello world","done":true,"done_reason":"stop","eval_count":3}`))
+		w.Write([]byte(`{"message":{"content":"hello world"},"done":true,"done_reason":"stop","eval_count":3}`))
 	}))
 	defer srv.Close()
 
@@ -25,6 +25,28 @@ func TestGenerateReturnsText(t *testing.T) {
 	}
 }
 
+// TestGenerateUsesChatEndpoint guards against regressing to /api/generate:
+// on reasoning-capable models (the qwen3 family), that endpoint has a known
+// Ollama bug where disabling "think" together with JSON format produces a
+// completely empty response (eval_count=0) — see TestGenerateEmptyResponse
+// IsADiagnosableError's doc comment. /api/chat doesn't hit it.
+func TestGenerateUsesChatEndpoint(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Write([]byte(`{"message":{"content":"ok"},"done":true,"done_reason":"stop","eval_count":1}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL)
+	if _, err := c.Generate(context.Background(), "model", "prompt", nil, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/api/chat" {
+		t.Errorf("expected Generate to call /api/chat, got %q", gotPath)
+	}
+}
+
 // TestGenerateReportsStreamedProgress guards the feature behind showing
 // "busy and making progress" in the review queue: a long generation is
 // requested with stream:true, and onProgress must be called as each chunk
@@ -32,14 +54,14 @@ func TestGenerateReturnsText(t *testing.T) {
 func TestGenerateReportsStreamedProgress(t *testing.T) {
 	var sawStream bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req generateRequest
+		var req chatRequest
 		json.NewDecoder(r.Body).Decode(&req)
 		sawStream = req.Stream
 
 		chunks := []string{
-			`{"response":"hel","done":false}`,
-			`{"response":"lo ","done":false}`,
-			`{"response":"world","done":true,"done_reason":"stop","eval_count":3}`,
+			`{"message":{"content":"hel"},"done":false}`,
+			`{"message":{"content":"lo "},"done":false}`,
+			`{"message":{"content":"world"},"done":true,"done_reason":"stop","eval_count":3}`,
 		}
 		for _, c := range chunks {
 			w.Write([]byte(c + "\n"))
@@ -52,8 +74,10 @@ func TestGenerateReportsStreamedProgress(t *testing.T) {
 
 	c := New(srv.URL)
 	var progress []int
-	got, err := c.Generate(context.Background(), "some-model", "prompt", nil, false, func(tokens int) {
+	var texts []string
+	got, err := c.Generate(context.Background(), "some-model", "prompt", nil, false, func(tokens int, textSoFar string) {
 		progress = append(progress, tokens)
+		texts = append(texts, textSoFar)
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -73,17 +97,20 @@ func TestGenerateReportsStreamedProgress(t *testing.T) {
 			break
 		}
 	}
+	if texts[0] != "hel" || texts[1] != "hello " || texts[2] != "hello world" {
+		t.Errorf("expected the accumulated text so far on each call, got %v", texts)
+	}
 }
 
 // TestGenerateEmptyResponseIsADiagnosableError guards against a real
-// production failure: Ollama can return HTTP 200 with an empty "response"
-// field (eval_count 0) when a model generates no tokens at all — seen with
-// a vision model + image input. Previously this silently returned "", nil
+// production failure: Ollama can return HTTP 200 with an empty response
+// (eval_count 0) when a model generates no tokens at all — seen with a
+// vision model + image input. Previously this silently returned "", nil
 // and the caller's JSON parse failed with an opaque "unexpected end of
 // JSON input", losing the done_reason/eval_count that actually explain why.
 func TestGenerateEmptyResponseIsADiagnosableError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"response":"","done":true,"done_reason":"load","eval_count":0}`))
+		w.Write([]byte(`{"message":{"content":""},"done":true,"done_reason":"load","eval_count":0}`))
 	}))
 	defer srv.Close()
 
@@ -102,13 +129,13 @@ func TestGenerateEmptyResponseIsADiagnosableError(t *testing.T) {
 // TestGenerateEmptyResponseOnLengthCutoffIsADiagnosableError guards against
 // what actually happened in production: eval_count was 1075 (real work
 // happened) and done_reason was "length" (cut off by the token/context
-// budget, not a natural stop) — yet Ollama's "response" field still came
-// back empty. The error must say a length cutoff happened, not claim zero
+// budget, not a natural stop) — yet Ollama's response still came back
+// empty. The error must say a length cutoff happened, not claim zero
 // tokens were generated (that was the bug: the message was hardcoded to
 // the eval_count=0 explanation regardless of what actually occurred).
 func TestGenerateEmptyResponseOnLengthCutoffIsADiagnosableError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"response":"","done":true,"done_reason":"length","eval_count":1075}`))
+		w.Write([]byte(`{"message":{"content":""},"done":true,"done_reason":"length","eval_count":1075}`))
 	}))
 	defer srv.Close()
 
@@ -127,15 +154,19 @@ func TestGenerateEmptyResponseOnLengthCutoffIsADiagnosableError(t *testing.T) {
 	}
 }
 
-// TestGenerateSetsGenerousTokenBudget guards against the root cause of the
-// length-cutoff bug above: without explicit num_predict/num_ctx, Ollama's
-// own defaults are tuned for short chat replies and are nowhere near
-// enough for a page image plus a full document transcription in JSON.
-func TestGenerateSetsGenerousTokenBudget(t *testing.T) {
-	var captured generateRequest
+// TestGenerateSetsExplicitTokenBudget guards against relying on Ollama's
+// own defaults (tuned for short chat replies, fine here) while also
+// guarding against the opposite mistake: an overly large num_ctx allocates
+// a proportionally large KV cache up front, which alone can get the whole
+// process OOM-killed on a memory-constrained host before generation even
+// starts (seen in production at num_ctx=16384). The only caller left sends
+// a short prompt and expects a short JSON object back, so the budget
+// should stay small.
+func TestGenerateSetsExplicitTokenBudget(t *testing.T) {
+	var captured chatRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		json.NewDecoder(r.Body).Decode(&captured)
-		w.Write([]byte(`{"response":"ok","done":true}`))
+		w.Write([]byte(`{"message":{"content":"ok"},"done":true}`))
 	}))
 	defer srv.Close()
 
@@ -143,11 +174,11 @@ func TestGenerateSetsGenerousTokenBudget(t *testing.T) {
 	if _, err := c.Generate(context.Background(), "model", "prompt", nil, false, nil); err != nil {
 		t.Fatal(err)
 	}
-	if captured.Options.NumPredict < 2048 {
-		t.Errorf("num_predict=%d is too small for a JSON document transcription", captured.Options.NumPredict)
+	if captured.Options.NumPredict < 128 {
+		t.Errorf("num_predict=%d is too small for a short JSON object", captured.Options.NumPredict)
 	}
-	if captured.Options.NumCtx < 8192 {
-		t.Errorf("num_ctx=%d is too small for prompt + page images + output", captured.Options.NumCtx)
+	if captured.Options.NumCtx < 512 || captured.Options.NumCtx > 4096 {
+		t.Errorf("num_ctx=%d should be modest: enough for a short prompt, not so large it risks an OOM kill", captured.Options.NumCtx)
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 
 	"docifier/internal/app"
 	"docifier/internal/store"
+	"docifier/internal/suggest"
 	"docifier/internal/vec"
 	"docifier/internal/webui"
 )
@@ -35,8 +36,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/pending/{id}/accept", s.handleAPIAccept)
 	mux.HandleFunc("POST /api/pending/{id}/reject", s.handleAPIReject)
 	mux.HandleFunc("POST /api/pending/{id}/retry", s.handleAPIRetry)
+	mux.HandleFunc("GET /api/pending/{id}/file", s.handleAPIPendingFile)
 	mux.HandleFunc("GET /api/archive/status", s.handleAPIArchiveStatus)
 	mux.HandleFunc("POST /api/archive/sync", s.handleAPIArchiveSync)
+	mux.HandleFunc("GET /api/archive/browse", s.handleAPIArchiveBrowse)
+	mux.HandleFunc("GET /api/archive/file", s.handleAPIArchiveFile)
 	mux.HandleFunc("GET /api/settings", s.handleAPIGetSettings)
 	mux.HandleFunc("PUT /api/settings", s.handleAPIPutSettings)
 	mux.HandleFunc("GET /api/ollama/tags", s.handleAPIOllamaTags)
@@ -50,20 +54,24 @@ func (s *Server) Handler() http.Handler {
 // store package's internal field names/casing. ---
 
 type pendingDTO struct {
-	ID                int64   `json:"id"`
-	SourcePath        string  `json:"sourcePath"`
-	DocType           string  `json:"docType,omitempty"`
-	DocDate           string  `json:"docDate,omitempty"`
-	Summary           string  `json:"summary,omitempty"`
-	SuggestedDir      string  `json:"suggestedDir,omitempty"`
-	SuggestedFilename string  `json:"suggestedFilename,omitempty"`
-	Rationale         string  `json:"rationale,omitempty"`
-	Confidence        float64 `json:"confidence,omitempty"`
-	Error             string  `json:"error,omitempty"`
-	ErrorStage        string  `json:"errorStage,omitempty"`
-	Stage             string  `json:"stage,omitempty"`
-	StageDetail       string  `json:"stageDetail,omitempty"`
-	CreatedAt         string  `json:"createdAt,omitempty"`
+	ID                int64                  `json:"id"`
+	SourcePath        string                 `json:"sourcePath"`
+	DocType           string                 `json:"docType,omitempty"`
+	DocDate           string                 `json:"docDate,omitempty"`
+	Summary           string                 `json:"summary,omitempty"`
+	SuggestedDir      string                 `json:"suggestedDir,omitempty"`
+	SuggestedFilename string                 `json:"suggestedFilename,omitempty"`
+	Candidates        []suggest.DirCandidate `json:"candidates,omitempty"`
+	Neighbors         []suggest.NeighborInfo `json:"neighbors,omitempty"`
+	Rationale         string                 `json:"rationale,omitempty"`
+	Confidence        float64                `json:"confidence,omitempty"`
+	Error             string                 `json:"error,omitempty"`
+	ErrorStage        string                 `json:"errorStage,omitempty"`
+	Stage             string                 `json:"stage,omitempty"`
+	StageDetail       string                 `json:"stageDetail,omitempty"`
+	StageProgress     float64                `json:"stageProgress,omitempty"`
+	StageOutput       string                 `json:"stageOutput,omitempty"`
+	CreatedAt         string                 `json:"createdAt,omitempty"`
 }
 
 func toPendingDTO(p store.PendingItem) pendingDTO {
@@ -71,7 +79,17 @@ func toPendingDTO(p store.PendingItem) pendingDTO {
 		ID: p.ID, SourcePath: p.SourcePath, DocType: p.DocType, DocDate: p.DocDate,
 		Summary: p.Summary, SuggestedDir: p.SuggestedDir, SuggestedFilename: p.SuggestedFilename,
 		Rationale: p.Rationale, Confidence: p.Confidence, Error: p.Error, ErrorStage: p.ErrorStage,
-		Stage: p.Stage, StageDetail: p.StageDetail,
+		Stage: p.Stage, StageDetail: p.StageDetail, StageProgress: p.StageProgress, StageOutput: p.StageOutput,
+	}
+	if p.CandidatesJSON != "" {
+		if err := json.Unmarshal([]byte(p.CandidatesJSON), &dto.Candidates); err != nil {
+			log.Printf("decode candidates for pending %d: %v", p.ID, err)
+		}
+	}
+	if p.NeighborsJSON != "" {
+		if err := json.Unmarshal([]byte(p.NeighborsJSON), &dto.Neighbors); err != nil {
+			log.Printf("decode neighbors for pending %d: %v", p.ID, err)
+		}
 	}
 	if !p.CreatedAt.IsZero() {
 		dto.CreatedAt = p.CreatedAt.Format("2006-01-02 15:04:05")
@@ -91,6 +109,7 @@ type pendingListResponse struct {
 	Processing []pendingDTO `json:"processing"`
 	Pending    []pendingDTO `json:"pending"`
 	Errored    []pendingDTO `json:"errored"`
+	Rejected   []pendingDTO `json:"rejected"`
 }
 
 func (s *Server) handleAPIPending(w http.ResponseWriter, r *http.Request) {
@@ -110,10 +129,16 @@ func (s *Server) handleAPIPending(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	rejected, err := db.PendingByStatus("rejected")
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, pendingListResponse{
 		Processing: toPendingDTOs(processing),
 		Pending:    toPendingDTOs(pending),
 		Errored:    toPendingDTOs(errored),
+		Rejected:   toPendingDTOs(rejected),
 	})
 }
 
@@ -130,6 +155,39 @@ func (s *Server) handleThumbnail(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "image/png")
 	w.Write(png)
+}
+
+// handleAPIPendingFile serves a pending item's source document inline so
+// the review UI can show the real PDF next to the suggestion form. The path
+// comes from the DB row (never from the request), and Range requests work via
+// http.ServeContent so PDF viewers can seek.
+func (s *Server) handleAPIPendingFile(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	item, err := s.App.DB.PendingByID(id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	f, err := os.Open(item.SourcePath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+
+	filename := filepath.Base(item.SourcePath)
+	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", filename))
+	http.ServeContent(w, r, filename, info.ModTime(), f)
 }
 
 type acceptRequest struct {
@@ -204,6 +262,7 @@ func (s *Server) handleAPIAccept(w http.ResponseWriter, r *http.Request) {
 		Path:            dest,
 		Dir:             relDir,
 		Filename:        filepath.Base(dest),
+		DocType:         item.DocType,
 		ContentText:     item.ExtractedText,
 		Embedding:       encoded,
 		EmbeddingSource: "content",
@@ -255,6 +314,20 @@ func (s *Server) handleAPIRetry(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := os.Stat(item.SourcePath); err != nil {
 		writeJSONError(w, http.StatusConflict, "source file no longer exists at "+item.SourcePath)
+		return
+	}
+
+	// Two concurrent runs over the same file would race on its pending row.
+	if item.Status == "processing" {
+		writeJSONError(w, http.StatusConflict, "already being processed")
+		return
+	}
+
+	// Flip to "processing" before returning so the very next poll of
+	// GET /api/pending already lists it under Processing, rather than
+	// still showing the stale suggestion until the goroutine gets going.
+	if _, err := s.App.DB.MarkProcessing(item.SourcePath); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
@@ -311,10 +384,7 @@ func (s *Server) handleAPIArchiveStatus(w http.ResponseWriter, r *http.Request) 
 // documents already filed under the archive folder; it doesn't read or move
 // anything in the upload folder.
 func (s *Server) handleAPIArchiveSync(w http.ResponseWriter, r *http.Request) {
-	settings := s.App.Settings()
-	if settings.ArchiveDir != "" {
-		s.App.Tracker.Start(s.App.DB, s.App.Client(), settings.EmbedModel, settings.ArchiveDir)
-	}
+	s.App.SyncArchive()
 	dto, err := s.archiveStatus()
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -323,10 +393,173 @@ func (s *Server) handleAPIArchiveSync(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, dto)
 }
 
+type archiveEntryDTO struct {
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	IsDir     bool   `json:"isDir"`
+	Size      int64  `json:"size,omitempty"`
+	ModTime   string `json:"modTime,omitempty"`
+	FileCount int    `json:"fileCount,omitempty"`
+	DirSize   int64  `json:"dirSize,omitempty"`
+}
+
+type archiveBrowseResponse struct {
+	Path    string            `json:"path"`
+	Parent  string            `json:"parent,omitempty"`
+	Entries []archiveEntryDTO `json:"entries"`
+}
+
+// cleanRelPath normalizes a "/"-separated relative path coming from a query
+// string: strips any leading slashes and resolves "." / ".." segments, so
+// the result is always relative (never escapes via a leading "/" or "..").
+func cleanRelPath(p string) string {
+	p = stdpath.Clean("/" + p)
+	p = strings.TrimPrefix(p, "/")
+	if p == "." {
+		p = ""
+	}
+	return p
+}
+
+// dirStats walks root and returns the total number of regular files and
+// their combined size. Entries that can't be stat'd (permissions, races)
+// are skipped rather than failing the whole walk.
+func dirStats(root string) (count int, size int64, err error) {
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		count++
+		size += info.Size()
+		return nil
+	})
+	return count, size, err
+}
+
+// handleAPIArchiveBrowse lists the contents of a directory under the
+// configured archive root, powering the archive tab's file browser. Each
+// subdirectory entry is annotated with its recursive file count and total
+// size so the UI can show "N files, X MB" without a separate round trip.
+func (s *Server) handleAPIArchiveBrowse(w http.ResponseWriter, r *http.Request) {
+	settings := s.App.Settings()
+	if settings.ArchiveDir == "" {
+		writeJSONError(w, http.StatusBadRequest, "archive directory is not configured")
+		return
+	}
+
+	relPath := cleanRelPath(r.URL.Query().Get("path"))
+
+	abs, err := safeJoin(settings.ArchiveDir, relPath, "")
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	info, err := os.Stat(abs)
+	if err != nil || !info.IsDir() {
+		writeJSONError(w, http.StatusBadRequest, "not a directory: "+relPath)
+		return
+	}
+
+	entries, err := os.ReadDir(abs)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	resp := archiveBrowseResponse{Path: relPath, Entries: []archiveEntryDTO{}}
+	if relPath != "" {
+		resp.Parent = stdpath.Dir(relPath)
+		if resp.Parent == "." {
+			resp.Parent = ""
+		}
+	}
+
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		childRel := stdpath.Join(relPath, e.Name())
+		childAbs := filepath.Join(abs, e.Name())
+		dto := archiveEntryDTO{Name: e.Name(), Path: childRel, IsDir: e.IsDir()}
+		if e.IsDir() {
+			count, size, err := dirStats(childAbs)
+			if err != nil {
+				log.Printf("stat archive dir %s: %v", childAbs, err)
+			}
+			dto.FileCount = count
+			dto.DirSize = size
+		} else if info, err := e.Info(); err == nil {
+			dto.Size = info.Size()
+			dto.ModTime = info.ModTime().Format("2006-01-02 15:04:05")
+		}
+		resp.Entries = append(resp.Entries, dto)
+	}
+
+	sort.Slice(resp.Entries, func(i, j int) bool {
+		if resp.Entries[i].IsDir != resp.Entries[j].IsDir {
+			return resp.Entries[i].IsDir
+		}
+		return strings.ToLower(resp.Entries[i].Name) < strings.ToLower(resp.Entries[j].Name)
+	})
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleAPIArchiveFile serves a single file from under the archive root,
+// either as an inline response (so the browser can render PDFs in a tab or
+// iframe) or, with ?download=1, as an attachment. Range requests are
+// supported via http.ServeContent so PDF viewers can jump around the file.
+func (s *Server) handleAPIArchiveFile(w http.ResponseWriter, r *http.Request) {
+	settings := s.App.Settings()
+	if settings.ArchiveDir == "" {
+		writeJSONError(w, http.StatusBadRequest, "archive directory is not configured")
+		return
+	}
+
+	relPath := cleanRelPath(r.URL.Query().Get("path"))
+	if relPath == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing path")
+		return
+	}
+
+	abs, err := safeJoin(settings.ArchiveDir, relPath, "")
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	info, err := os.Stat(abs)
+	if err != nil || info.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+
+	f, err := os.Open(abs)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer f.Close()
+
+	filename := filepath.Base(abs)
+	disposition := "inline"
+	if r.URL.Query().Get("download") == "1" {
+		disposition = "attachment"
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`%s; filename="%s"`, disposition, filename))
+	http.ServeContent(w, r, filename, info.ModTime(), f)
+}
+
 type settingsDTO struct {
 	UploadDir   string `json:"uploadDir"`
 	ArchiveDir  string `json:"archiveDir"`
 	OllamaHost  string `json:"ollamaHost"`
+	OCRHost     string `json:"ocrHost"`
 	VisionModel string `json:"visionModel"`
 	EmbedModel  string `json:"embedModel"`
 	Configured  bool   `json:"configured"`
@@ -334,7 +567,7 @@ type settingsDTO struct {
 
 func toSettingsDTO(s store.Settings) settingsDTO {
 	return settingsDTO{
-		UploadDir: s.UploadDir, ArchiveDir: s.ArchiveDir, OllamaHost: s.OllamaHost,
+		UploadDir: s.UploadDir, ArchiveDir: s.ArchiveDir, OllamaHost: s.OllamaHost, OCRHost: s.OCRHost,
 		VisionModel: s.VisionModel, EmbedModel: s.EmbedModel, Configured: s.Configured(),
 	}
 }
@@ -347,7 +580,7 @@ func (s *Server) handleAPIGetSettings(w http.ResponseWriter, r *http.Request) {
 // UI (the setup wizard and the Settings page both post here): it validates,
 // persists, and — via App.Update — applies the change live (restarts the
 // watcher on a new upload folder, re-indexes on a new archive folder,
-// rebuilds the Ollama client on a new host), no restart required.
+// rebuilds the Ollama/OCR clients on a new host), no restart required.
 func (s *Server) handleAPIPutSettings(w http.ResponseWriter, r *http.Request) {
 	var body settingsDTO
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -359,6 +592,7 @@ func (s *Server) handleAPIPutSettings(w http.ResponseWriter, r *http.Request) {
 		UploadDir:   strings.TrimSpace(body.UploadDir),
 		ArchiveDir:  strings.TrimSpace(body.ArchiveDir),
 		OllamaHost:  strings.TrimSpace(body.OllamaHost),
+		OCRHost:     strings.TrimSpace(body.OCRHost),
 		VisionModel: strings.TrimSpace(body.VisionModel),
 		EmbedModel:  strings.TrimSpace(body.EmbedModel),
 	}

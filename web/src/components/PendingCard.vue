@@ -1,21 +1,37 @@
 <script setup>
 import { ref } from 'vue'
 import ConfidenceBadge from './ConfidenceBadge.vue'
-import { thumbnailUrl, acceptPending, rejectPending } from '../api.js'
+import { thumbnailUrl, pendingFileUrl, acceptPending, rejectPending, retryPending } from '../api.js'
 
 const props = defineProps({
   item: { type: Object, required: true },
+  selected: { type: Boolean, default: false },
 })
 
 // Emitted once the API call actually succeeds, so the parent list only
 // drops the card when the server has confirmed the move/rejection.
-const emit = defineEmits(['resolved'])
+const emit = defineEmits(['resolved', 'reprocess', 'select'])
 
 const dir = ref(props.item.suggestedDir ?? '')
 const filename = ref(props.item.suggestedFilename ?? '')
 const busy = ref(false)
 const error = ref('')
 const imgFailed = ref(false)
+
+const candidates = props.item.candidates ?? []
+const neighbors = props.item.neighbors ?? []
+// Filenames the top candidate folder already holds — the naming convention
+// the suggested filename is meant to follow.
+const exampleFilenames = (candidates[0]?.exampleFilenames ?? []).slice(0, 3)
+const hasDetails = neighbors.length > 0 || candidates.length > 0
+
+function pct(score) {
+  return `${Math.round((score ?? 0) * 100)}%`
+}
+
+function pickCandidate(candidateDir) {
+  dir.value = candidateDir
+}
 
 async function accept() {
   if (!filename.value.trim()) {
@@ -34,6 +50,22 @@ async function accept() {
   }
 }
 
+// Re-runs the whole pipeline on the source file. The server flips the item
+// to "processing" before responding, so the parent's refresh moves this card
+// into the Processing list, and a fresh suggestion replaces it when done —
+// any edits made to the fields here are discarded.
+async function reprocess() {
+  error.value = ''
+  busy.value = true
+  try {
+    await retryPending(props.item.id)
+    emit('reprocess', props.item.id)
+  } catch (e) {
+    error.value = e.message || 'Failed to reprocess.'
+    busy.value = false
+  }
+}
+
 async function reject() {
   error.value = ''
   busy.value = true
@@ -48,7 +80,12 @@ async function reject() {
 </script>
 
 <template>
-  <article class="card item">
+  <article
+    class="card item"
+    :class="{ selected }"
+    @click="emit('select', item.id)"
+    @focusin="emit('select', item.id)"
+  >
     <div class="preview">
       <img
         v-if="!imgFailed"
@@ -57,6 +94,13 @@ async function reject() {
         @error="imgFailed = true"
       />
       <div v-else class="preview-fallback">No preview</div>
+      <a
+        class="open-pdf"
+        :href="pendingFileUrl(item.id)"
+        target="_blank"
+        rel="noopener"
+        @click.stop
+      >Open PDF</a>
     </div>
 
     <div class="fields">
@@ -68,6 +112,59 @@ async function reject() {
 
       <p v-if="item.summary" class="summary">{{ item.summary }}</p>
       <p v-if="item.rationale" class="rationale">{{ item.rationale }}</p>
+
+      <div v-if="candidates.length > 1" class="candidates">
+        <span class="candidates-label">Most likely folders, based on similar documents already filed:</span>
+        <div class="candidate-chips">
+          <button
+            v-for="c in candidates"
+            :key="c.dir"
+            type="button"
+            class="candidate-chip"
+            :class="{ selected: dir === c.dir }"
+            :title="c.exampleFilenames && c.exampleFilenames.length ? c.exampleFilenames.join('\n') : ''"
+            :disabled="busy"
+            @click="pickCandidate(c.dir)"
+          >
+            {{ c.dir || '(archive root)' }}
+            <span class="candidate-count">{{ c.count }} similar</span>
+          </button>
+        </div>
+      </div>
+
+      <details v-if="hasDetails" class="details" @click.stop>
+        <summary>Why this suggestion?</summary>
+
+        <section v-if="neighbors.length">
+          <h4>Similar documents in the archive</h4>
+          <ul>
+            <li v-for="n in neighbors" :key="n.path">
+              <span class="score">{{ pct(n.score) }}</span>
+              <span class="path">{{ n.path }}</span>
+            </li>
+          </ul>
+        </section>
+
+        <section v-if="candidates.length">
+          <h4>Candidate folders</h4>
+          <ul>
+            <li v-for="c in candidates" :key="c.dir">
+              <span class="score">{{ pct(c.score) }}</span>
+              <span class="path">{{ c.dir || '(archive root)' }}</span>
+              <span class="candidate-count">{{ c.count }} similar</span>
+            </li>
+          </ul>
+        </section>
+
+        <section v-if="exampleFilenames.length">
+          <h4>Example filenames in the top folder</h4>
+          <ul>
+            <li v-for="f in exampleFilenames" :key="f">
+              <span class="path">{{ f }}</span>
+            </li>
+          </ul>
+        </section>
+      </details>
 
       <div class="field">
         <label :for="`dir-${item.id}`">Folder (relative to archive root)</label>
@@ -90,6 +187,12 @@ async function reject() {
         <button class="btn btn-primary" :disabled="busy" @click="accept">
           {{ busy ? 'Working…' : 'Accept' }}
         </button>
+        <button
+          class="btn"
+          :disabled="busy"
+          title="Run the document through the pipeline again for a fresh suggestion"
+          @click="reprocess"
+        >Reprocess</button>
         <button class="btn btn-danger-ghost" :disabled="busy" @click="reject">Reject</button>
       </div>
     </div>
@@ -104,7 +207,18 @@ async function reject() {
   margin-bottom: 1rem;
 }
 
+.item {
+  cursor: pointer;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.item.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent), var(--shadow-sm);
+}
+
 .preview {
+  position: relative;
   flex: none;
   width: 130px;
   height: 168px;
@@ -112,6 +226,25 @@ async function reject() {
   overflow: hidden;
   background: var(--surface-muted);
   border: 1px solid var(--border);
+}
+
+/* The embedded viewer is hidden on narrow screens (see ReviewQueue), so
+   this link is the way to read the full document there. */
+.open-pdf {
+  position: absolute;
+  inset: auto 0 0 0;
+  padding: 0.3rem 0;
+  text-align: center;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--accent);
+  text-decoration: none;
+  background: color-mix(in srgb, var(--surface) 90%, transparent);
+  border-top: 1px solid var(--border);
+}
+
+.open-pdf:hover {
+  text-decoration: underline;
 }
 
 .preview img {
@@ -171,6 +304,97 @@ async function reject() {
 
 .field + .field {
   margin-top: 0.55rem;
+}
+
+.candidates {
+  margin-bottom: 0.7rem;
+}
+
+.candidates-label {
+  display: block;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  margin-bottom: 0.35rem;
+}
+
+.candidate-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.candidate-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: var(--radius-sm);
+  padding: 0.3rem 0.6rem;
+  font-size: 0.82rem;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.candidate-chip:hover {
+  border-color: var(--accent);
+}
+
+.candidate-chip.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft, var(--surface-muted));
+}
+
+.candidate-count {
+  font-size: 0.72rem;
+  color: var(--text-faint);
+}
+
+.details {
+  margin-bottom: 0.7rem;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.details summary {
+  cursor: pointer;
+  font-weight: 600;
+  user-select: none;
+}
+
+.details h4 {
+  margin: 0.6rem 0 0.2rem;
+  font-size: 0.75rem;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-faint);
+}
+
+.details ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.details li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  padding: 0.1rem 0;
+}
+
+.details .score {
+  flex: none;
+  width: 2.6rem;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.details .path {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
 }
 
 .error-text {

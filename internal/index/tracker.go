@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"docifier/internal/ocr"
 	"docifier/internal/ollama"
 	"docifier/internal/store"
 )
@@ -39,7 +40,7 @@ func (t *Tracker) Snapshot() Status {
 // Start kicks off a Sync run in a new goroutine unless one is already in
 // progress, in which case it's a no-op. It returns true if a run was
 // started.
-func (t *Tracker) Start(db *store.DB, client *ollama.Client, embedModel, archiveRoot string) bool {
+func (t *Tracker) Start(db *store.DB, client *ollama.Client, ocrClient *ocr.Client, embedModel string, maxPages int, dpi float64, archiveRoot string) bool {
 	t.mu.Lock()
 	if t.status.Running {
 		t.mu.Unlock()
@@ -53,7 +54,7 @@ func (t *Tracker) Start(db *store.DB, client *ollama.Client, embedModel, archive
 	t.mu.Unlock()
 
 	go func() {
-		added, err := Sync(context.Background(), db, client, embedModel, archiveRoot, func(done, total int) {
+		added, err := Sync(context.Background(), db, client, ocrClient, embedModel, maxPages, dpi, archiveRoot, func(done, total int) {
 			t.mu.Lock()
 			t.status.Done = done
 			t.status.Total = total

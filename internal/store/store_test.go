@@ -16,6 +16,31 @@ func openTestDB(t *testing.T) *DB {
 	return db
 }
 
+func TestPendingStatus(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if got, err := db.PendingStatus("/nope.pdf"); err != nil || got != "" {
+		t.Errorf("unknown path: got (%q, %v), want empty", got, err)
+	}
+	id, err := db.InsertPending(PendingItem{SourcePath: "/a.pdf"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := db.PendingStatus("/a.pdf"); got != "pending" {
+		t.Errorf("got %q, want pending", got)
+	}
+	if err := db.ResolvePending(id, "rejected"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := db.PendingStatus("/a.pdf"); got != "rejected" {
+		t.Errorf("got %q, want rejected", got)
+	}
+}
+
 func TestCatalogInsertAndQuery(t *testing.T) {
 	db := openTestDB(t)
 
@@ -66,6 +91,120 @@ func TestCatalogInsertAndQuery(t *testing.T) {
 	}
 	if all[0].Dir != "Finance/2026" || all[0].EmbeddingSource != "content" {
 		t.Fatalf("upsert did not update row: %+v", all[0])
+	}
+}
+
+// TestCatalogUpsertPreservesDocTypeWhenNotProvided guards index.Sync's
+// path<->content embedding upgrades: Sync never knows a document's type
+// (no LLM classification runs there), so re-upserting an entry with an
+// empty DocType must not erase a type set earlier (e.g. by the accept
+// flow after a pipeline run guessed one via retrieval).
+func TestCatalogUpsertPreservesDocTypeWhenNotProvided(t *testing.T) {
+	db := openTestDB(t)
+
+	if err := db.InsertCatalogEntry(CatalogEntry{
+		Path: "/archive/foo.pdf", Dir: "Finance", Filename: "foo.pdf", DocType: "invoice",
+		Embedding: []byte{1, 2, 3, 4}, EmbeddingSource: "content",
+	}); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	// Simulate a later Sync upgrade pass, which re-upserts with no DocType.
+	if err := db.InsertCatalogEntry(CatalogEntry{
+		Path: "/archive/foo.pdf", Dir: "Finance", Filename: "foo.pdf", DocType: "",
+		Embedding: []byte{9, 9, 9, 9}, EmbeddingSource: "content",
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	all, err := db.AllCatalogEntries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].DocType != "invoice" {
+		t.Fatalf("expected DocType preserved across an upsert with no new value, got %+v", all)
+	}
+}
+
+func TestCatalogEmbeddingSource(t *testing.T) {
+	db := openTestDB(t)
+
+	_, exists, err := db.CatalogEmbeddingSource("/archive/foo.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exists {
+		t.Fatal("expected no entry yet")
+	}
+
+	if err := db.InsertCatalogEntry(CatalogEntry{
+		Path: "/archive/foo.pdf", Dir: "Finance", Filename: "foo.pdf",
+		Embedding: []byte{1, 2, 3, 4}, EmbeddingSource: "path",
+	}); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	source, exists, err := db.CatalogEmbeddingSource("/archive/foo.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exists || source != "path" {
+		t.Fatalf("expected source %q, got %q (exists=%v)", "path", source, exists)
+	}
+}
+
+func TestPendingCandidatesJSONRoundTrip(t *testing.T) {
+	db := openTestDB(t)
+
+	const candidates = `[{"dir":"_Family","score":0.91,"count":3},{"dir":"_Guido","score":0.88,"count":2}]`
+	id, err := db.InsertPending(PendingItem{
+		SourcePath: "/upload/scan1.pdf", SuggestedDir: "_Family", SuggestedFilename: "2026-01-01_doc.pdf",
+		CandidatesJSON: candidates,
+	})
+	if err != nil {
+		t.Fatalf("insert pending: %v", err)
+	}
+
+	got, err := db.PendingByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CandidatesJSON != candidates {
+		t.Fatalf("expected candidates_json to round-trip via PendingByID, got %q", got.CandidatesJSON)
+	}
+
+	list, err := db.PendingByStatus("pending")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].CandidatesJSON != candidates {
+		t.Fatalf("expected candidates_json to round-trip via PendingByStatus, got %+v", list)
+	}
+}
+
+func TestPendingNeighborsJSONRoundTrip(t *testing.T) {
+	db := openTestDB(t)
+
+	const neighbors = `[{"path":"_Family/20250325_Umzugsservice.pdf","score":1}]`
+	id, err := db.InsertPending(PendingItem{SourcePath: "/upload/scan1.pdf", NeighborsJSON: neighbors})
+	if err != nil {
+		t.Fatalf("insert pending: %v", err)
+	}
+
+	got, err := db.PendingByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.NeighborsJSON != neighbors {
+		t.Fatalf("expected neighbors_json to round-trip via PendingByID, got %q", got.NeighborsJSON)
+	}
+
+	list, err := db.PendingByStatus("pending")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].NeighborsJSON != neighbors {
+		t.Fatalf("expected neighbors_json to round-trip via PendingByStatus, got %+v", list)
 	}
 }
 
@@ -202,6 +341,9 @@ func TestCorrections(t *testing.T) {
 	}
 	if all[0].FinalDir != "Finance/Invoices" || all[0].FinalFilename != "2026-01-01_Acme.pdf" {
 		t.Fatalf("unexpected correction: %+v", all[0])
+	}
+	if all[0].DocType != "invoice" {
+		t.Fatalf("expected DocType to round-trip, got %q", all[0].DocType)
 	}
 }
 
@@ -381,7 +523,7 @@ func TestSetStageUpdatesWhileProcessing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := db.SetStage("/upload/a.pdf", "extract", "140 tokens generated (12s)"); err != nil {
+	if err := db.SetStage("/upload/a.pdf", "extract", "140 tokens generated (12s)", 0.5, `{"full_text": "partial...`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -391,6 +533,12 @@ func TestSetStageUpdatesWhileProcessing(t *testing.T) {
 	}
 	if item.Stage != "extract" || item.StageDetail != "140 tokens generated (12s)" {
 		t.Errorf("unexpected stage state: %+v", item)
+	}
+	if item.StageProgress != 0.5 {
+		t.Errorf("expected StageProgress 0.5, got %v", item.StageProgress)
+	}
+	if item.StageOutput != `{"full_text": "partial...` {
+		t.Errorf("expected the streamed output text, got %q", item.StageOutput)
 	}
 }
 
@@ -408,7 +556,7 @@ func TestSetStageDoesNotResurrectFinishedItem(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := db.SetStage("/upload/a.pdf", "suggest", "stale update"); err != nil {
+	if err := db.SetStage("/upload/a.pdf", "suggest", "stale update", 0.9, "stale output"); err != nil {
 		t.Fatal(err)
 	}
 

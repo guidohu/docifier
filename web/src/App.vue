@@ -1,8 +1,10 @@
 <script setup>
 import { onMounted } from 'vue'
-import { RouterLink, RouterView } from 'vue-router'
+import { RouterLink, RouterView, useRoute } from 'vue-router'
 import SettingsPage from './views/SettingsPage.vue'
 import { settingsState, refreshSettings } from './settingsStore.js'
+
+const route = useRoute()
 
 onMounted(refreshSettings)
 </script>
@@ -10,7 +12,7 @@ onMounted(refreshSettings)
 <template>
   <div class="shell">
     <header class="topbar">
-      <div class="topbar-inner">
+      <div class="topbar-inner" :class="{ wide: route.meta.wide }">
         <div class="brand">
           <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true">
             <rect width="32" height="32" rx="7" fill="var(--accent)" />
@@ -26,7 +28,7 @@ onMounted(refreshSettings)
         </nav>
       </div>
     </header>
-    <main class="container">
+    <main class="container" :class="{ wide: route.meta.wide }">
       <!-- Not configured yet (no upload/archive folder set): show the
            setup wizard full-screen regardless of the URL, until the
            required settings are saved. -->
@@ -61,6 +63,10 @@ onMounted(refreshSettings)
   display: flex;
   align-items: center;
   justify-content: space-between;
+}
+
+.topbar-inner.wide {
+  max-width: 1500px;
 }
 
 .brand {
@@ -99,5 +105,9 @@ nav {
 
 main.container {
   padding-top: 2rem;
+}
+
+main.container.wide {
+  max-width: 1500px;
 }
 </style>

@@ -35,7 +35,21 @@ services:
       - OLLAMA_HOST=ollama:11434
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - "ollama pull ${VISION_MODEL:-qwen3-vl:4b} && ollama pull ${EMBED_MODEL:-embeddinggemma}"
+      - "ollama pull ${VISION_MODEL:-qwen2.5:1.5b} && ollama pull ${EMBED_MODEL:-embeddinggemma}"
+
+  # Dedicated OCR engine (Surya): reads text off each scanned page so it
+  # never needs to be sent as an image to the LLM. See /ocrservice.
+  ocr:
+    build: ./ocrservice
+    restart: unless-stopped
+    volumes:
+      - ocr_models:/root/.cache
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 180s
 
   docifier:
     build: .
@@ -45,6 +59,8 @@ services:
         condition: service_healthy
       ollama-pull:
         condition: service_completed_successfully
+      ocr:
+        condition: service_healthy
     ports:
       - "8787:8787"
     volumes:
@@ -56,10 +72,12 @@ services:
       - -archive-dir=/data/archive
       - -db=/data/db/docifier.db
       - -ollama-host=${OLLAMA_HOST:-http://ollama:11434}
-      - -vision-model=${VISION_MODEL:-qwen3-vl:4b}
+      - -ocr-host=${OCR_HOST:-http://ocr:8000}
+      - -vision-model=${VISION_MODEL:-qwen2.5:1.5b}
       - -embed-model=${EMBED_MODEL:-embeddinggemma}
       - -http-addr=:8787
 
 volumes:
   ollama_data:
+  ocr_models:
   docifier_db:

@@ -11,6 +11,7 @@ export const settingsState = reactive({
   uploadDir: '',
   archiveDir: '',
   ollamaHost: '',
+  ocrHost: '',
   visionModel: '',
   embedModel: '',
   error: '',

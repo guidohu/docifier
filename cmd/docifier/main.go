@@ -1,7 +1,7 @@
-// Command docifier watches a scanner's upload folder, reads each new PDF
-// with a local vision LLM, and suggests where it belongs in an existing
-// document archive. Nothing is moved until the user accepts the suggestion
-// in the local review UI.
+// Command docifier watches a scanner's upload folder, OCRs each new PDF via
+// a dedicated local OCR sidecar, classifies it with a local text LLM, and
+// suggests where it belongs in an existing document archive. Nothing is
+// moved until the user accepts the suggestion in the local review UI.
 //
 // Upload/archive folders and the Ollama models are editable at runtime via
 // the Settings UI; CLI flags only seed those values the very first time the
@@ -33,8 +33,11 @@ func main() {
 		UploadDir:   cfg.UploadDir,
 		ArchiveDir:  cfg.ArchiveDir,
 		OllamaHost:  cfg.OllamaHost,
+		OCRHost:     cfg.OCRHost,
 		VisionModel: cfg.VisionModel,
 		EmbedModel:  cfg.EmbedModel,
+		MaxPages:    cfg.MaxPagesForVision,
+		RenderDPI:   cfg.RenderDPI,
 	})
 	if err != nil {
 		log.Fatalf("initialize app: %v", err)
