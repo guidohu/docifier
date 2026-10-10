@@ -2,6 +2,8 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { fetchArchiveStatus, triggerArchiveSync } from '../api.js'
 import ArchiveBrowser from '../components/ArchiveBrowser.vue'
+import NoFolders from '../components/NoFolders.vue'
+import { settingsState } from '../settingsStore.js'
 
 const status = ref(null)
 const loading = ref(true)
@@ -45,13 +47,24 @@ async function rescan() {
   }
 }
 
-onMounted(load)
+// The archive page needs an archive folder (an upload folder is not required).
+const noArchive = computed(() => settingsState.archives.length === 0)
+
+onMounted(() => {
+  if (noArchive.value) {
+    loading.value = false
+    return
+  }
+  load()
+})
 onUnmounted(() => timer && clearInterval(timer))
 </script>
 
 <template>
   <div>
     <h1>Archive</h1>
+    <NoFolders v-if="noArchive" detail="Add at least one archive folder in Settings: the folder where your documents are already filed. It is what suggestions are based on." />
+    <template v-else>
     <p class="subtitle">
       This is the index the app suggests destinations from — built from the files already
       filed in your archive, not from anything in the upload folder.
@@ -64,7 +77,7 @@ onUnmounted(() => timer && clearInterval(timer))
     <div v-else-if="status" class="card stat-card">
       <div class="row">
         <span class="label">Archive root</span>
-        <code>{{ status.archiveDir }}</code>
+        <code>{{ status.archive }}</code>
       </div>
 
       <div class="count">
@@ -95,8 +108,9 @@ onUnmounted(() => timer && clearInterval(timer))
     </p>
 
     <h2 class="section-title">Browse archive</h2>
-    <ArchiveBrowser v-if="status?.archiveDir" />
+    <ArchiveBrowser v-if="status?.archive" />
     <p v-else-if="!loading" class="footnote">Set an archive folder in Settings to browse it here.</p>
+    </template>
   </div>
 </template>
 

@@ -2,25 +2,39 @@ import { reactive } from 'vue'
 import { fetchSettings } from './api.js'
 
 // Small shared reactive store (not a full Pinia setup — this app only has
-// one piece of cross-view state). App.vue uses `loaded`/`configured` to
+// two pieces of cross-view state). App.vue uses `loaded`/`configured` to
 // decide whether to show the setup wizard; SettingsPage.vue reads/writes
-// the rest and calls refresh() after saving.
-export const settingsState = reactive({
+// the rest. These are the logged-in user's own settings.
+const empty = () => ({
   loaded: false,
   configured: false,
-  uploadDir: '',
-  archiveDir: '',
-  ollamaHost: '',
-  ocrHost: '',
-  visionModel: '',
-  embedModel: '',
+  // The user's folders, in order: [{ kind: 'local' | 'owncloud', path, name }].
+  uploads: [],
+  archives: [],
+  owncloud: { url: '', username: '', passwordSet: false },
+  problem: '',
+  // What is still missing before anything gets processed (no upload or no archive folder).
+  warning: '',
+  localRoot: '',
+  models: { ollamaHost: '', ocrHost: '', visionModel: '', embedModel: '' },
   error: '',
 })
 
+export const settingsState = reactive(empty())
+
+export function applySettings(s) {
+  Object.assign(settingsState, empty(), s, { loaded: true, error: '' })
+  settingsState.uploads = settingsState.uploads ?? []
+  settingsState.archives = settingsState.archives ?? []
+}
+
+export function resetSettings() {
+  Object.assign(settingsState, empty())
+}
+
 export async function refreshSettings() {
   try {
-    const s = await fetchSettings()
-    Object.assign(settingsState, s, { loaded: true, error: '' })
+    applySettings(await fetchSettings())
   } catch (e) {
     settingsState.error = e.message || 'Failed to load settings.'
     settingsState.loaded = true

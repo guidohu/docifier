@@ -13,6 +13,7 @@ import (
 	"docifier/internal/config"
 	"docifier/internal/extract"
 	"docifier/internal/ollama"
+	"docifier/internal/storage"
 	"docifier/internal/store"
 	"docifier/internal/suggest"
 )
@@ -39,51 +40,67 @@ type Pipeline struct {
 	Cfg *config.Config // static tuning knobs only: MaxPagesForVision, RenderDPI, TopK*
 }
 
-// Process extracts, embeds and suggests a destination for the PDF at path,
-// then enqueues it in the pending-review table. Errors are recorded against
+// Process extracts, embeds and suggests a destination for a PDF in user's
+// upload folder (path is relative to that folder), then enqueues it in the
+// pending-review table. Errors are recorded against
 // the item (so they're visible in the review UI) rather than returned,
 // since this runs from a background watcher goroutine with no caller to
 // report to. Settings (models, archive dir) are read fresh on each call, so
 // a change made in the UI mid-run takes effect on the next document.
-func (p *Pipeline) Process(ctx context.Context, path string) {
-	log.Printf("processing %s", path)
+func (p *Pipeline) Process(ctx context.Context, user, path string) {
+	log.Printf("processing %s for %s", path, user)
 
 	db := p.App.DB
 	client := p.App.Client()
-	settings := p.App.Settings()
+	models := p.App.Models()
+	upload := p.App.User(user).Upload()
 
 	// Visible in the review queue the moment processing starts, not only
 	// once it finishes — extraction alone can take anywhere from seconds
 	// to a couple of minutes on CPU, during which the file would otherwise
 	// have no record in the database at all.
-	if _, err := db.MarkProcessing(path); err != nil {
+	if _, err := db.MarkProcessing(user, path); err != nil {
 		log.Printf("mark processing %s: %v", path, err)
 	}
 
-	setStage(db, path, "extract")
-	fullText, images, err := extract.ExtractText(ctx, p.App.OCRClient(), path, p.Cfg.MaxPagesForVision, p.Cfg.RenderDPI)
+	setStage(db, user, path, "extract")
+	if upload == nil {
+		p.recordError(user, path, "extract", "the upload folder is not available — check it in Settings")
+		return
+	}
+	// The renderer needs a file on this machine: the file itself for a
+	// folder on the server, a temporary download for ownCloud.
+	local, cleanup, err := storage.Fetch(ctx, upload, path)
+	if err != nil {
+		log.Printf("fetch %s: %v", path, err)
+		p.recordError(user, path, "extract", err.Error())
+		return
+	}
+	defer cleanup()
+
+	fullText, images, err := extract.ExtractText(ctx, p.App.OCRClient(), local, p.Cfg.MaxPagesForVision, p.Cfg.RenderDPI)
 	if err != nil {
 		log.Printf("extract %s: %v", path, err)
-		p.recordError(path, "extract", err.Error())
+		p.recordError(user, path, "extract", err.Error())
 		return
 	}
 
-	setStage(db, path, "embed")
-	embedding, err := client.Embed(ctx, settings.EmbedModel, fullText)
+	setStage(db, user, path, "embed")
+	embedding, err := client.Embed(ctx, models.EmbedModel, fullText)
 	if err != nil {
 		log.Printf("embed %s: %v", path, err)
-		p.recordError(path, "embed", err.Error())
+		p.recordError(user, path, "embed", err.Error())
 		return
 	}
 
-	setStage(db, path, "catalog")
-	catalog, err := db.AllCatalogEntries()
+	setStage(db, user, path, "catalog")
+	catalog, err := db.AllCatalogEntries(user)
 	if err != nil {
 		log.Printf("load catalog: %v", err)
-		p.recordError(path, "catalog", err.Error())
+		p.recordError(user, path, "catalog", err.Error())
 		return
 	}
-	corrections, err := db.AllCorrections()
+	corrections, err := db.AllCorrections(user)
 	if err != nil {
 		log.Printf("load corrections: %v", err)
 		corrections = nil
@@ -95,33 +112,35 @@ func (p *Pipeline) Process(ctx context.Context, path string) {
 	// similar (see suggest.GuessDocType) rather than classified by an LLM.
 	// Date and summary come from one short LLM call over the start of the
 	// text; if it fails or the model isn't sure, fall back to cheap text
-	// heuristics (extract.GuessDocDate, extract.Preview) so a flaky model
+	// heuristics (extract.FindDates, extract.Preview) so a flaky model
 	// call doesn't lose the whole document.
 	doc := &extract.Document{
 		DocType:  suggest.GuessDocType(neighbors, embedding, corrections, p.Cfg.TopKCorrections),
 		FullText: fullText,
 	}
 
-	setStage(db, path, "analyze")
-	date, summary, err := suggest.Analyze(ctx, client, settings.VisionModel, fullText, analysisChars,
-		progressReporter(db, path, "analyze"))
+	setStage(db, user, path, "analyze")
+	analysis, err := suggest.Analyze(ctx, client, models.VisionModel, fullText, analysisChars,
+		progressReporter(db, user, path, "analyze"))
 	if err != nil {
-		log.Printf("analyze %s: %v (falling back to text heuristics)", path, err)
+		log.Printf("analyze %s: %v (falling back to dates found in the text)", path, err)
 	}
-	doc.DocDate, doc.Summary = date, summary
-	if doc.DocDate == "" {
-		doc.DocDate = extract.GuessDocDate(fullText)
+	// On a model failure Analyze still returns the dates it found in the
+	// text itself, so those are used either way.
+	doc.Dates, doc.Summary = analysis.Dates, analysis.Summary
+	if len(doc.Dates) > 0 {
+		doc.DocDate = doc.Dates[0].Date
 	}
 	if doc.Summary == "" {
 		doc.Summary = extract.Preview(fullText, previewLen)
 	}
 
-	setStage(db, path, "suggest")
-	sg, err := suggest.Suggest(ctx, client, settings.VisionModel, doc, embedding, neighbors, corrections, p.Cfg.TopKCorrections, p.Cfg.MaxDirCandidates,
-		progressReporter(db, path, "suggest"))
+	setStage(db, user, path, "suggest")
+	sg, err := suggest.Suggest(ctx, client, models.VisionModel, doc, embedding, neighbors, corrections, p.Cfg.TopKCorrections, p.Cfg.MaxDirCandidates,
+		progressReporter(db, user, path, "suggest"))
 	if err != nil {
 		log.Printf("suggest %s: %v", path, err)
-		p.recordError(path, "suggest", err.Error())
+		p.recordError(user, path, "suggest", err.Error())
 		return
 	}
 
@@ -140,7 +159,20 @@ func (p *Pipeline) Process(ctx context.Context, path string) {
 		log.Printf("marshal neighbors for %s: %v", path, err)
 	}
 
-	_, err = db.InsertPending(store.PendingItem{
+	dateOptionsJSON, err := json.Marshal(sg.DateOptions)
+	if err != nil {
+		log.Printf("marshal date options for %s: %v", path, err)
+	}
+
+	// Every prompt sent to a language model, exactly as sent, for the
+	// "Why this suggestion?" view.
+	prompts := []suggest.Prompt{analysis.Prompt, sg.Prompt}
+	promptsJSON, err := json.Marshal(prompts)
+	if err != nil {
+		log.Printf("marshal prompts for %s: %v", path, err)
+	}
+
+	_, err = db.InsertPending(user, store.PendingItem{
 		SourcePath:        path,
 		ExtractedText:     doc.FullText,
 		DocType:           doc.DocType,
@@ -150,6 +182,8 @@ func (p *Pipeline) Process(ctx context.Context, path string) {
 		SuggestedFilename: sg.SuggestedFilename,
 		CandidatesJSON:    string(candidatesJSON),
 		NeighborsJSON:     string(neighborsJSON),
+		DateOptionsJSON:   string(dateOptionsJSON),
+		PromptsJSON:       string(promptsJSON),
 		Rationale:         sg.Rationale,
 		Confidence:        sg.Confidence,
 		ThumbnailPNG:      thumb,
@@ -162,16 +196,16 @@ func (p *Pipeline) Process(ctx context.Context, path string) {
 	log.Printf("queued for review: %s -> %s/%s (confidence %.2f)", path, sg.SuggestedDir, sg.SuggestedFilename, sg.Confidence)
 }
 
-func (p *Pipeline) recordError(path, stage, msg string) {
-	if _, err := p.App.DB.InsertPending(store.PendingItem{SourcePath: path, Error: msg, ErrorStage: stage}); err != nil {
+func (p *Pipeline) recordError(user, path, stage, msg string) {
+	if _, err := p.App.DB.InsertPending(user, store.PendingItem{SourcePath: path, Error: msg, ErrorStage: stage}); err != nil {
 		log.Printf("record error for %s: %v", path, err)
 	}
 }
 
 // setStage transitions to a new pipeline stage, clearing whatever detail,
 // progress and streamed output belonged to the previous one.
-func setStage(db *store.DB, path, stage string) {
-	if err := db.SetStage(path, stage, "", 0, ""); err != nil {
+func setStage(db *store.DB, user, path, stage string) {
+	if err := db.SetStage(user, path, stage, "", 0, ""); err != nil {
 		log.Printf("set stage %s for %s: %v", stage, path, err)
 	}
 }
@@ -185,7 +219,7 @@ func setStage(db *store.DB, path, stage string) {
 // the model's output being written live in a "Details" view. Rate-limited
 // to progressInterval regardless of how often it's called, since a model
 // can emit thousands of tokens over several minutes.
-func progressReporter(db *store.DB, path, stage string) func(tokens int, textSoFar string) {
+func progressReporter(db *store.DB, user, path, stage string) func(tokens int, textSoFar string) {
 	start := time.Now()
 	var last time.Time
 	return func(tokens int, textSoFar string) {
@@ -199,7 +233,7 @@ func progressReporter(db *store.DB, path, stage string) func(tokens int, textSoF
 			progress = 0.97
 		}
 		detail := fmt.Sprintf("%d tokens generated (%ds)", tokens, int(now.Sub(start).Seconds()))
-		if err := db.SetStage(path, stage, detail, progress, textSoFar); err != nil {
+		if err := db.SetStage(user, path, stage, detail, progress, textSoFar); err != nil {
 			log.Printf("set stage %s for %s: %v", stage, path, err)
 		}
 	}

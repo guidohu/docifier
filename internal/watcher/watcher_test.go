@@ -2,11 +2,26 @@ package watcher
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"golang.org/x/net/webdav"
+
+	"docifier/internal/storage"
 )
+
+func localFS(t *testing.T, dir string) storage.FS {
+	t.Helper()
+	f, err := storage.NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
 
 func TestIsPDF(t *testing.T) {
 	cases := map[string]bool{
@@ -26,13 +41,13 @@ func TestIsPDF(t *testing.T) {
 }
 
 func TestWaitUntilStableForAlreadyWrittenFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "scan.pdf")
-	if err := os.WriteFile(path, []byte("%PDF-1.4 ..."), 0o644); err != nil {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "scan.pdf"), []byte("%PDF-1.4 ..."), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	start := time.Now()
-	if !waitUntilStable(path) {
+	if !waitUntilStable(context.Background(), localFS(t, dir), "scan.pdf") {
 		t.Fatal("expected a file that never changes to be reported stable")
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
@@ -41,22 +56,24 @@ func TestWaitUntilStableForAlreadyWrittenFile(t *testing.T) {
 }
 
 func TestWaitUntilStableMissingFile(t *testing.T) {
-	if waitUntilStable(filepath.Join(t.TempDir(), "does-not-exist.pdf")) {
+	if waitUntilStable(context.Background(), localFS(t, t.TempDir()), "does-not-exist.pdf") {
 		t.Fatal("expected false for a file that never appears")
 	}
 }
 
 func TestDispatchCallsHandleOnceForSamePath(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "scan.pdf")
-	if err := os.WriteFile(path, []byte("%PDF-1.4 ..."), 0o644); err != nil {
+	dir := t.TempDir()
+	path := "scan.pdf"
+	if err := os.WriteFile(filepath.Join(dir, path), []byte("%PDF-1.4 ..."), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	w := &Watcher{seen: map[string]bool{}}
+	w := &Watcher{f: localFS(t, dir), seen: map[string]bool{}}
 	calls := make(chan string, 10)
+	ctx := context.Background()
 
-	w.dispatch(path, func(p string) { calls <- p })
-	w.dispatch(path, func(p string) { calls <- p }) // duplicate event, should be a no-op
+	w.dispatch(ctx, path, func(p string) { calls <- p })
+	w.dispatch(ctx, path, func(p string) { calls <- p }) // duplicate event, should be a no-op
 
 	select {
 	case <-calls:
@@ -74,16 +91,17 @@ func TestDispatchCallsHandleOnceForSamePath(t *testing.T) {
 
 func TestScanDispatchesNewFilesAndSkipsAlreadySeen(t *testing.T) {
 	dir := t.TempDir()
-	first := filepath.Join(dir, "a.pdf")
-	if err := os.WriteFile(first, []byte("%PDF-1.4 ..."), 0o644); err != nil {
+	first := "a.pdf"
+	if err := os.WriteFile(filepath.Join(dir, first), []byte("%PDF-1.4 ..."), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	w := &Watcher{seen: map[string]bool{}}
+	w := &Watcher{f: localFS(t, dir), seen: map[string]bool{}}
 	calls := make(chan string, 10)
 	handle := func(p string) { calls <- p }
+	ctx := context.Background()
 
-	w.scan(dir, handle)
+	w.scan(ctx, handle)
 	select {
 	case p := <-calls:
 		if p != first {
@@ -96,7 +114,7 @@ func TestScanDispatchesNewFilesAndSkipsAlreadySeen(t *testing.T) {
 	// A second scan with nothing new must not re-dispatch the same file —
 	// this is what keeps the periodic backstop scan from reprocessing
 	// everything in the folder on every tick.
-	w.scan(dir, handle)
+	w.scan(ctx, handle)
 	select {
 	case p := <-calls:
 		t.Fatalf("unexpected re-dispatch of %s on an unchanged directory", p)
@@ -105,11 +123,11 @@ func TestScanDispatchesNewFilesAndSkipsAlreadySeen(t *testing.T) {
 	}
 
 	// A genuinely new file must still be picked up by a later scan.
-	second := filepath.Join(dir, "b.pdf")
-	if err := os.WriteFile(second, []byte("%PDF-1.4 ..."), 0o644); err != nil {
+	second := "b.pdf"
+	if err := os.WriteFile(filepath.Join(dir, second), []byte("%PDF-1.4 ..."), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	w.scan(dir, handle)
+	w.scan(ctx, handle)
 	select {
 	case p := <-calls:
 		if p != second {
@@ -138,11 +156,11 @@ func TestRunPicksUpFileAddedAfterStartupViaPeriodicScan(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go Run(ctx, dir, func(p string) { calls <- p })
+	go Run(ctx, localFS(t, dir), func(p string) { calls <- p })
 
 	time.Sleep(150 * time.Millisecond) // let Run register with fsnotify
-	path := filepath.Join(dir, "late.pdf")
-	if err := os.WriteFile(path, []byte("%PDF-1.4 ..."), 0o644); err != nil {
+	path := "late.pdf"
+	if err := os.WriteFile(filepath.Join(dir, path), []byte("%PDF-1.4 ..."), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -153,5 +171,84 @@ func TestRunPicksUpFileAddedAfterStartupViaPeriodicScan(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("file added after startup was never picked up")
+	}
+}
+
+func TestScanIgnoresFoldersHiddenAndNonPDFFiles(t *testing.T) {
+	dir := t.TempDir()
+	os.Mkdir(filepath.Join(dir, "sub.pdf"), 0o755) // a folder that looks like a PDF
+	os.WriteFile(filepath.Join(dir, ".hidden.pdf"), []byte("x"), 0o644)
+	os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("x"), 0o644)
+	os.WriteFile(filepath.Join(dir, "ok.pdf"), []byte("x"), 0o644)
+
+	w := &Watcher{f: localFS(t, dir), seen: map[string]bool{}}
+	calls := make(chan string, 10)
+	w.scan(context.Background(), func(p string) { calls <- p })
+
+	select {
+	case p := <-calls:
+		if p != "ok.pdf" {
+			t.Fatalf("got %s, want ok.pdf", p)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected ok.pdf")
+	}
+	select {
+	case p := <-calls:
+		t.Fatalf("unexpected dispatch of %s", p)
+	case <-time.After(500 * time.Millisecond):
+	}
+}
+
+// An ownCloud upload folder has no filesystem events: new files are found by
+// listing it.
+func TestRunPollsAnOwnCloudFolder(t *testing.T) {
+	oldScan, oldStable := remoteScanInterval, remoteStableInterval
+	remoteScanInterval, remoteStableInterval = 100*time.Millisecond, 50*time.Millisecond
+	defer func() { remoteScanInterval, remoteStableInterval = oldScan, oldStable }()
+
+	dir := t.TempDir()
+	h := &webdav.Handler{Prefix: "/dav", FileSystem: webdav.Dir(dir), LockSystem: webdav.NewMemLS()}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u, p, ok := r.BasicAuth(); !ok || u != "alice" || p != "pw" {
+			http.Error(w, "no", http.StatusUnauthorized)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	f, err := storage.NewDAV(storage.Conn{URL: srv.URL + "/dav/", Username: "alice", Password: "pw"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, "early.pdf"), []byte("%PDF-1.4"), 0o644)
+
+	calls := make(chan string, 10)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go Run(ctx, f, func(p string) { calls <- p })
+
+	expect := func(want string) {
+		t.Helper()
+		select {
+		case p := <-calls:
+			if p != want {
+				t.Fatalf("got %s, want %s", p, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s was never picked up", want)
+		}
+	}
+	expect("early.pdf")
+
+	os.WriteFile(filepath.Join(dir, "late.pdf"), []byte("%PDF-1.4"), 0o644)
+	expect("late.pdf")
+
+	// Handled once only, although every poll lists it again.
+	select {
+	case p := <-calls:
+		t.Fatalf("%s handled twice", p)
+	case <-time.After(600 * time.Millisecond):
 	}
 }

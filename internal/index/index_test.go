@@ -8,10 +8,24 @@ import (
 	"path/filepath"
 	"testing"
 
+	"golang.org/x/net/webdav"
+
 	"docifier/internal/ocr"
 	"docifier/internal/ollama"
+	"docifier/internal/storage"
 	"docifier/internal/store"
 )
+
+const alice = "alice"
+
+func localFS(t *testing.T, dir string) storage.FS {
+	t.Helper()
+	f, err := storage.NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
 
 // pdfWithoutEmbeddedText has an empty content stream, standing in for a
 // pure scan whose only source of text is the OCR sidecar.
@@ -73,7 +87,7 @@ func TestSyncEmbedsContentFromOCRForScannedFiles(t *testing.T) {
 	}
 	defer db.Close()
 
-	added, err := Sync(context.Background(), db, ollama.New(embedSrv.URL), ocr.New(ocrSrv.URL), "embed-model", 0, 100, archiveRoot, nil)
+	added, err := Sync(context.Background(), db, alice, ollama.New(embedSrv.URL), ocr.New(ocrSrv.URL), "embed-model", 0, 100, localFS(t, archiveRoot), nil)
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -81,7 +95,7 @@ func TestSyncEmbedsContentFromOCRForScannedFiles(t *testing.T) {
 		t.Fatalf("expected 1 entry added, got %d", added)
 	}
 
-	all, err := db.AllCatalogEntries()
+	all, err := db.AllCatalogEntries(alice)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +127,7 @@ func TestSyncFallsBackToPathEmbeddingWhenExtractionFails(t *testing.T) {
 	}
 	defer db.Close()
 
-	added, err := Sync(context.Background(), db, ollama.New(embedSrv.URL), ocr.New(ocrSrv.URL), "embed-model", 0, 100, archiveRoot, nil)
+	added, err := Sync(context.Background(), db, alice, ollama.New(embedSrv.URL), ocr.New(ocrSrv.URL), "embed-model", 0, 100, localFS(t, archiveRoot), nil)
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -121,7 +135,7 @@ func TestSyncFallsBackToPathEmbeddingWhenExtractionFails(t *testing.T) {
 		t.Fatalf("expected 1 entry added, got %d", added)
 	}
 
-	all, err := db.AllCatalogEntries()
+	all, err := db.AllCatalogEntries(alice)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +146,7 @@ func TestSyncFallsBackToPathEmbeddingWhenExtractionFails(t *testing.T) {
 
 func TestSyncSkipsEntriesAlreadyHavingContentEmbedding(t *testing.T) {
 	archiveRoot := t.TempDir()
-	path := writePDF(t, archiveRoot, "scan.pdf", pdfWithoutEmbeddedText)
+	writePDF(t, archiveRoot, "scan.pdf", pdfWithoutEmbeddedText)
 
 	ocrCalled := false
 	ocrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -149,14 +163,14 @@ func TestSyncSkipsEntriesAlreadyHavingContentEmbedding(t *testing.T) {
 	}
 	defer db.Close()
 
-	if err := db.InsertCatalogEntry(store.CatalogEntry{
-		Path: path, Dir: ".", Filename: "scan.pdf",
+	if err := db.InsertCatalogEntry(alice, store.CatalogEntry{
+		Path: "scan.pdf", Dir: ".", Filename: "scan.pdf",
 		Embedding: []byte{1, 2, 3, 4}, EmbeddingSource: "content",
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	added, err := Sync(context.Background(), db, ollama.New(embedSrv.URL), ocr.New(ocrSrv.URL), "embed-model", 0, 100, archiveRoot, nil)
+	added, err := Sync(context.Background(), db, alice, ollama.New(embedSrv.URL), ocr.New(ocrSrv.URL), "embed-model", 0, 100, localFS(t, archiveRoot), nil)
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -170,7 +184,7 @@ func TestSyncSkipsEntriesAlreadyHavingContentEmbedding(t *testing.T) {
 
 func TestSyncUpgradesExistingPathOnlyEntryToContent(t *testing.T) {
 	archiveRoot := t.TempDir()
-	path := writePDF(t, archiveRoot, "scan.pdf", pdfWithoutEmbeddedText)
+	writePDF(t, archiveRoot, "scan.pdf", pdfWithoutEmbeddedText)
 
 	ocrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"text":"recognized content"}`))
@@ -185,14 +199,14 @@ func TestSyncUpgradesExistingPathOnlyEntryToContent(t *testing.T) {
 	}
 	defer db.Close()
 
-	if err := db.InsertCatalogEntry(store.CatalogEntry{
-		Path: path, Dir: ".", Filename: "scan.pdf",
+	if err := db.InsertCatalogEntry(alice, store.CatalogEntry{
+		Path: "scan.pdf", Dir: ".", Filename: "scan.pdf",
 		Embedding: []byte{1, 2, 3, 4}, EmbeddingSource: "path",
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	added, err := Sync(context.Background(), db, ollama.New(embedSrv.URL), ocr.New(ocrSrv.URL), "embed-model", 0, 100, archiveRoot, nil)
+	added, err := Sync(context.Background(), db, alice, ollama.New(embedSrv.URL), ocr.New(ocrSrv.URL), "embed-model", 0, 100, localFS(t, archiveRoot), nil)
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -200,11 +214,76 @@ func TestSyncUpgradesExistingPathOnlyEntryToContent(t *testing.T) {
 		t.Errorf("expected 0 newly added entries (upgrading an existing one), got %d", added)
 	}
 
-	all, err := db.AllCatalogEntries()
+	all, err := db.AllCatalogEntries(alice)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(all) != 1 || all[0].EmbeddingSource != "content" {
 		t.Fatalf("expected the existing entry upgraded to a content embedding, got %+v", all)
+	}
+}
+
+// The archive can be a folder in ownCloud: its files are downloaded for
+// text extraction, and the catalog stores paths relative to the folder.
+func TestSyncIndexesAnOwnCloudArchive(t *testing.T) {
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "Finance"), 0o755)
+	writePDF(t, filepath.Join(dir, "Finance"), "20250101_Bank.pdf", pdfWithoutEmbeddedText)
+
+	h := &webdav.Handler{Prefix: "/dav", FileSystem: webdav.Dir(dir), LockSystem: webdav.NewMemLS()}
+	davSrv := httptest.NewServer(h)
+	defer davSrv.Close()
+	archive, err := storage.NewDAV(storage.Conn{URL: davSrv.URL + "/dav/"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ocrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"text":"bank statement"}`))
+	}))
+	defer ocrSrv.Close()
+	embedSrv := embeddingServer(t)
+	defer embedSrv.Close()
+
+	db, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	added, err := Sync(context.Background(), db, alice, ollama.New(embedSrv.URL), ocr.New(ocrSrv.URL), "embed-model", 0, 100, archive, nil)
+	if err != nil || added != 1 {
+		t.Fatalf("Sync = %d, %v", added, err)
+	}
+	all, _ := db.AllCatalogEntries(alice)
+	if len(all) != 1 || all[0].Path != "Finance/20250101_Bank.pdf" || all[0].Dir != "Finance" ||
+		all[0].EmbeddingSource != "content" || all[0].ContentText != "bank statement" {
+		t.Errorf("catalog = %+v", all)
+	}
+}
+
+func TestSyncCatalogsEachUsersArchiveSeparately(t *testing.T) {
+	embedSrv := embeddingServer(t)
+	defer embedSrv.Close()
+	ocrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"text":""}`)) }))
+	defer ocrSrv.Close()
+	db, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	aliceDir, bobDir := t.TempDir(), t.TempDir()
+	writePDF(t, aliceDir, "alice.pdf", "x")
+	writePDF(t, bobDir, "bob.pdf", "x")
+	for user, dir := range map[string]string{"alice": aliceDir, "bob": bobDir} {
+		if _, err := Sync(context.Background(), db, user, ollama.New(embedSrv.URL), ocr.New(ocrSrv.URL), "m", 0, 100, localFS(t, dir), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, _ := db.AllCatalogEntries("alice")
+	b, _ := db.AllCatalogEntries("bob")
+	if len(a) != 1 || a[0].Path != "alice.pdf" || len(b) != 1 || b[0].Path != "bob.pdf" {
+		t.Errorf("alice: %+v, bob: %+v", a, b)
 	}
 }

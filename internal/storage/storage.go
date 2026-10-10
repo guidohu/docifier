@@ -1,0 +1,261 @@
+// Package storage gives the upload and archive folders one interface,
+// whether they are directories on the server or folders in a user's
+// ownCloud reached over WebDAV. All paths passed in and out are
+// slash-separated and relative to the folder's root ("" is the root itself).
+package storage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// The kinds of storage a user can choose for a folder.
+const (
+	KindLocal    = "local"
+	KindOwnCloud = "owncloud"
+)
+
+var (
+	ErrNotExist = fs.ErrNotExist
+	ErrExist    = fs.ErrExist
+)
+
+// Entry is a file or folder.
+type Entry struct {
+	Name    string
+	IsDir   bool
+	Size    int64
+	ModTime time.Time
+}
+
+// FS is a folder tree.
+type FS interface {
+	Kind() string
+	// Identity names the tree (server path, or WebDAV URL and user): two
+	// FS values with the same identity are the same tree.
+	Identity() string
+
+	List(ctx context.Context, dir string) ([]Entry, error)
+	Stat(ctx context.Context, rel string) (Entry, error)
+	Open(ctx context.Context, rel string) (io.ReadCloser, error)
+	// Write creates the file; it fails with ErrExist rather than overwrite.
+	// The parent folder must exist.
+	Write(ctx context.Context, rel string, r io.Reader) error
+	MkdirAll(ctx context.Context, rel string) error
+	Remove(ctx context.Context, rel string) error
+	// Rename moves a file within the tree; it fails with ErrExist rather
+	// than overwrite. The target's parent folder must exist.
+	Rename(ctx context.Context, from, to string) error
+}
+
+// Clean validates and normalizes a relative path: no absolute paths, no
+// ".." that climbs out, no NUL bytes. The empty path (the root) is valid.
+func Clean(rel string) (string, error) {
+	if strings.ContainsRune(rel, 0) {
+		return "", errors.New("invalid path")
+	}
+	rel = strings.ReplaceAll(rel, "\\", "/")
+	// Resolve "." and ".." ourselves: ".." is fine as long as it doesn't
+	// climb above the root ("a/b/../c"), which path.Clean would hide by
+	// clamping "/../x" to "/x".
+	var segs []string
+	for _, seg := range strings.Split(rel, "/") {
+		switch seg {
+		case "", ".":
+		case "..":
+			if len(segs) == 0 {
+				return "", errors.New("path escapes the folder")
+			}
+			segs = segs[:len(segs)-1]
+		default:
+			segs = append(segs, seg)
+		}
+	}
+	return strings.Join(segs, "/"), nil
+}
+
+// Join returns dir/name relative to the root.
+func Join(dir, name string) string {
+	if dir == "" || dir == "." {
+		return name
+	}
+	return dir + "/" + name
+}
+
+// IsHidden reports whether a file name is a dotfile (skipped everywhere).
+func IsHidden(name string) bool { return strings.HasPrefix(name, ".") }
+
+// Exists reports whether rel exists.
+func Exists(ctx context.Context, f FS, rel string) (bool, error) {
+	_, err := f.Stat(ctx, rel)
+	if errors.Is(err, ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// Walk calls fn for every file below dir (recursively, skipping dotfiles and
+// dot folders), with its path relative to the root.
+func Walk(ctx context.Context, f FS, dir string, fn func(rel string, e Entry) error) error {
+	entries, err := f.List(ctx, dir)
+	if err != nil {
+		return err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	for _, e := range entries {
+		if IsHidden(e.Name) {
+			continue
+		}
+		rel := Join(dir, e.Name)
+		if e.IsDir {
+			if err := Walk(ctx, f, rel, fn); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := fn(rel, e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// localPather is implemented by trees that are directories on this machine.
+type localPather interface {
+	LocalPath(rel string) (string, error)
+}
+
+// Fetch makes the file readable as a local path (the PDF renderer needs
+// one): the file itself for a server folder, a temporary copy for anything
+// else. Call cleanup when done; it is always safe to call.
+func Fetch(ctx context.Context, f FS, rel string) (localPath string, cleanup func(), err error) {
+	f, rel = Resolve(f, rel)
+	if lp, ok := f.(localPather); ok {
+		p, err := lp.LocalPath(rel)
+		return p, func() {}, err
+	}
+	src, err := f.Open(ctx, rel)
+	if err != nil {
+		return "", func() {}, err
+	}
+	defer src.Close()
+
+	tmp, err := os.CreateTemp("", "docifier-*"+path.Ext(rel))
+	if err != nil {
+		return "", func() {}, err
+	}
+	cleanup = func() { os.Remove(tmp.Name()) }
+	if _, err := io.Copy(tmp, src); err != nil {
+		tmp.Close()
+		cleanup()
+		return "", func() {}, fmt.Errorf("download %s: %w", rel, err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return "", func() {}, err
+	}
+	return tmp.Name(), cleanup, nil
+}
+
+// Transfer moves a file from one tree to another (or within one): a rename
+// when both are the same tree, otherwise a copy followed by deleting the
+// source — never in the other order, so a failure can't lose the file. The
+// target's parent folder must exist; an existing target is never replaced.
+func Transfer(ctx context.Context, src FS, srcRel string, dst FS, dstRel string) error {
+	// Several folders presented as one: work with the folders themselves, so
+	// two paths in one ownCloud are moved there, not downloaded and uploaded.
+	src, srcRel = Resolve(src, srcRel)
+	dst, dstRel = Resolve(dst, dstRel)
+	if src.Identity() == dst.Identity() {
+		return src.Rename(ctx, srcRel, dstRel)
+	}
+	r, err := src.Open(ctx, srcRel)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", srcRel, err)
+	}
+	defer r.Close()
+	if err := dst.Write(ctx, dstRel, r); err != nil {
+		return fmt.Errorf("write %s: %w", dstRel, err)
+	}
+	if err := src.Remove(ctx, srcRel); err != nil {
+		return fmt.Errorf("remove %s after copying: %w", srcRel, err)
+	}
+	return nil
+}
+
+// inlineTypes are the file types a browser may display from our own origin.
+// Anything else (HTML, SVG, scripts, ...) is always sent as a download, so a
+// hostile file in a shared folder can't run script in a user's session.
+var inlineTypes = map[string]bool{".pdf": true, ".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".txt": true}
+
+// ServeFile sends a file to a browser, inline (so PDFs open in the viewer)
+// or as a download. Range requests work, so PDF viewers can seek.
+func ServeFile(w http.ResponseWriter, r *http.Request, f FS, rel string, download bool) {
+	name := path.Base(rel)
+	f, rel = Resolve(f, rel)
+	disposition := "inline"
+	if download || !inlineTypes[strings.ToLower(path.Ext(name))] {
+		disposition = "attachment"
+	}
+	cd := disposition + "; filename*=UTF-8''" + escapeHeaderFilename(name)
+
+	switch f := f.(type) {
+	case *Local:
+		p, err := f.LocalPath(rel)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		file, err := os.Open(p)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil || info.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Disposition", cd)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		http.ServeContent(w, r, name, info.ModTime(), file)
+	case *DAV:
+		f.serve(w, r, rel, cd)
+	default:
+		r2, err := f.Open(r.Context(), rel)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer r2.Close()
+		w.Header().Set("Content-Disposition", cd)
+		io.Copy(w, r2)
+	}
+}
+
+func escapeHeaderFilename(name string) string {
+	var b strings.Builder
+	for _, c := range []byte(name) {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', strings.IndexByte("-._~", c) >= 0:
+			b.WriteByte(c)
+		default:
+			b.WriteString("%" + strings.ToUpper(strconv.FormatInt(int64(c)+256, 16)[1:]))
+		}
+	}
+	return b.String()
+}

@@ -1,8 +1,21 @@
-async function request(path, options) {
+// Called when the server says we are not logged in (the session ended, or
+// the account was removed), so the app can send the user to the login page.
+let onUnauthorized = () => {}
+export function setUnauthorizedHandler(fn) {
+  onUnauthorized = fn
+}
+
+// `ownAuth` is for the login/status calls themselves, where a 401 is an
+// answer ("wrong password"), not a lost session.
+async function request(path, options = {}, { ownAuth = false } = {}) {
   const res = await fetch(path, {
     headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
     ...options,
   })
+  if (res.status === 401 && !ownAuth) {
+    onUnauthorized()
+  }
   if (!res.ok) {
     let message = res.statusText
     try {
@@ -32,12 +45,27 @@ export function rejectPending(id) {
   return request(`/api/pending/${id}/reject`, { method: 'POST' })
 }
 
+// Documents docifier moved into the archive, newest first.
+export function fetchAccepted(limit = 10) {
+  return request(`/api/accepted?limit=${limit}`)
+}
+
+// Moves an accepted document back to the upload folder, under the name it
+// arrived with, and puts it back in the review queue.
+export function undoAccepted(id) {
+  return request(`/api/pending/${id}/undo`, { method: 'POST' })
+}
+
 export function retryPending(id) {
   return request(`/api/pending/${id}/retry`, { method: 'POST' })
 }
 
 export function pendingFileUrl(id) {
   return `/api/pending/${id}/file`
+}
+
+export function reprocessAllPending() {
+  return request('/api/pending/reprocess-all', { method: 'POST' })
 }
 
 export function fetchArchiveStatus() {
@@ -67,14 +95,43 @@ export function fetchOllamaModels() {
   return request('/api/ollama/tags')
 }
 
-export function browse(path) {
-  const qs = path ? `?path=${encodeURIComponent(path)}` : ''
-  return request(`/api/browse${qs}`)
+// Lists subfolders for the folder picker: on the server (kind "local", path
+// absolute) or in ownCloud (kind "owncloud", path relative to the WebDAV URL,
+// using the connection from the form).
+export function browse({ kind, path, owncloud }) {
+  return request('/api/browse', {
+    method: 'POST',
+    body: JSON.stringify({ kind, path: path ?? '', owncloud: owncloud ?? {} }),
+  })
 }
 
-export function browseArchive(path) {
-  const qs = path ? `?path=${encodeURIComponent(path)}` : ''
-  return request(`/api/archive/browse${qs}`)
+export function login(username, password) {
+  return request('/api/login', { method: 'POST', body: JSON.stringify({ username, password }) }, { ownAuth: true })
+}
+
+export function logout() {
+  return request('/api/logout', { method: 'POST' }, { ownAuth: true })
+}
+
+export function fetchMe() {
+  return request('/api/me', {}, { ownAuth: true })
+}
+
+export function fetchAuthStatus() {
+  return request('/api/auth-status', {}, { ownAuth: true })
+}
+
+// Hashes a password on the server, for the configuration file.
+export function hashPassword(password) {
+  return request('/api/password-hash', { method: 'POST', body: JSON.stringify({ password }) }, { ownAuth: true })
+}
+
+export function browseArchive(path, { stats = true } = {}) {
+  const qs = new URLSearchParams()
+  if (path) qs.set('path', path)
+  if (!stats) qs.set('stats', '0')
+  const q = qs.toString()
+  return request(`/api/archive/browse${q ? '?' + q : ''}`)
 }
 
 export function archiveFileUrl(path, { download = false } = {}) {

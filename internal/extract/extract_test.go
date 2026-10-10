@@ -127,26 +127,6 @@ func TestExtractTextFallsBackToOCRWhenEmbeddedTextIsSparse(t *testing.T) {
 	}
 }
 
-func TestGuessDocDatePrefersISOFormat(t *testing.T) {
-	text := "Rechnung vom 15.10.2013\nReferenz 2013-10-20 abc"
-	if got := GuessDocDate(text); got != "2013-10-20" {
-		t.Errorf("expected the ISO-style date to win, got %q", got)
-	}
-}
-
-func TestGuessDocDateFallsBackToGermanFormat(t *testing.T) {
-	text := "Datum: 15.10.2013\nBetrag: 42.00 EUR"
-	if got := GuessDocDate(text); got != "2013-10-15" {
-		t.Errorf("expected the German-style date converted to ISO, got %q", got)
-	}
-}
-
-func TestGuessDocDateReturnsEmptyWhenNoDateFound(t *testing.T) {
-	if got := GuessDocDate("no dates here at all"); got != "" {
-		t.Errorf("expected no date, got %q", got)
-	}
-}
-
 func TestPreviewReturnsShortTextUnchanged(t *testing.T) {
 	if got := Preview("  hello   world  ", 100); got != "hello world" {
 		t.Errorf("expected collapsed whitespace, got %q", got)

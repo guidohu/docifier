@@ -212,6 +212,89 @@ func TestEmbedReturnsVector(t *testing.T) {
 	}
 }
 
+func TestEmbedCropsLongText(t *testing.T) {
+	var got int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req embedRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		got = len([]rune(req.Prompt))
+		w.Write([]byte(`{"embedding":[1]}`))
+	}))
+	defer srv.Close()
+
+	// Multi-byte runes: cropping must count characters, not bytes.
+	if _, err := New(srv.URL).Embed(context.Background(), "m", strings.Repeat("ä", maxEmbedChars*3)); err != nil {
+		t.Fatal(err)
+	}
+	if got != maxEmbedChars {
+		t.Errorf("sent %d chars, want %d", got, maxEmbedChars)
+	}
+}
+
+func TestEmbedShrinksAndRetriesWhenOllamaSaysTooLong(t *testing.T) {
+	var sizes []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req embedRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		n := len([]rune(req.Prompt))
+		sizes = append(sizes, n)
+		if n > 1500 {
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte(`{"error":"the input length exceeds the context length"}`))
+			return
+		}
+		w.Write([]byte(`{"embedding":[1,2]}`))
+	}))
+	defer srv.Close()
+
+	emb, err := New(srv.URL).Embed(context.Background(), "m", strings.Repeat("x", 20000))
+	if err != nil {
+		t.Fatalf("expected success after shrinking, got %v (sizes %v)", err, sizes)
+	}
+	if len(emb) != 2 {
+		t.Errorf("got %v", emb)
+	}
+	want := []int{6000, 3000, 1500}
+	if len(sizes) != len(want) || sizes[0] != want[0] || sizes[1] != want[1] || sizes[2] != want[2] {
+		t.Errorf("attempt sizes = %v, want %v", sizes, want)
+	}
+}
+
+func TestEmbedGivesUpOnContextErrorAtMinimumSize(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write([]byte(`{"error":"the input length exceeds the context length"}`))
+	}))
+	defer srv.Close()
+
+	_, err := New(srv.URL).Embed(context.Background(), "m", strings.Repeat("x", 20000))
+	if err == nil || !strings.Contains(err.Error(), "exceeds the context length") {
+		t.Fatalf("expected the server's error, got %v", err)
+	}
+	if calls > 10 {
+		t.Errorf("retry loop did not terminate promptly: %d calls", calls)
+	}
+}
+
+func TestEmbedDoesNotRetryOtherErrors(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte(`{"error":"model not found"}`))
+	}))
+	defer srv.Close()
+
+	if _, err := New(srv.URL).Embed(context.Background(), "m", "text"); err == nil {
+		t.Fatal("expected error")
+	}
+	if calls != 1 {
+		t.Errorf("calls = %d, want 1", calls)
+	}
+}
+
 func TestTagsListsModelNames(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"models":[{"name":"qwen3-vl:4b"},{"name":"embeddinggemma:latest"}]}`))

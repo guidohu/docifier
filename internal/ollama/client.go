@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -219,8 +220,47 @@ type embedResponse struct {
 	Embedding []float32 `json:"embedding"`
 }
 
-// Embed returns the embedding vector for text using the given embedding model.
+const (
+	// maxEmbedChars is the first-attempt cap on text sent to the embedding
+	// model. Embedding models have a small context window (often 2048
+	// tokens) and Ollama rejects longer input outright instead of cutting
+	// it, so a multi-page scan would otherwise fail. The start of a document
+	// carries what identifies it (sender, subject, type), so cropping the
+	// tail costs little retrieval quality.
+	maxEmbedChars = 6000
+	// minEmbedChars stops the shrink-and-retry loop: if even this much text
+	// doesn't fit, the problem isn't the text length.
+	minEmbedChars = 400
+)
+
+// Embed returns the embedding vector for text using the given embedding
+// model. Text longer than the model's context is cropped: first to
+// maxEmbedChars, then, if Ollama still reports the input as too long
+// (token count per character varies by language, OCR noise and model),
+// halved and retried until it fits.
 func (c *Client) Embed(ctx context.Context, model, text string) ([]float32, error) {
+	runes := []rune(text)
+	if len(runes) > maxEmbedChars {
+		runes = runes[:maxEmbedChars]
+	}
+
+	for {
+		emb, err := c.embedOnce(ctx, model, string(runes))
+		var tooLong *contextLengthError
+		if !errors.As(err, &tooLong) || len(runes) <= minEmbedChars {
+			return emb, err
+		}
+		runes = runes[:max(len(runes)/2, minEmbedChars)]
+	}
+}
+
+// contextLengthError is Ollama's "input length exceeds the context length"
+// rejection, kept distinguishable so Embed can retry with less text.
+type contextLengthError struct{ msg string }
+
+func (e *contextLengthError) Error() string { return e.msg }
+
+func (c *Client) embedOnce(ctx context.Context, model, text string) ([]float32, error) {
 	body, err := json.Marshal(embedRequest{Model: model, Prompt: text})
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
@@ -243,7 +283,11 @@ func (c *Client) Embed(ctx context.Context, model, text string) ([]float32, erro
 		return nil, fmt.Errorf("read response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("ollama returned %s: %s", resp.Status, string(respBody))
+		msg := fmt.Sprintf("ollama returned %s: %s", resp.Status, string(respBody))
+		if strings.Contains(string(respBody), "exceeds the context length") {
+			return nil, &contextLengthError{msg}
+		}
+		return nil, errors.New(msg)
 	}
 
 	var er embedResponse

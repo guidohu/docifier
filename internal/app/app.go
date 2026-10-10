@@ -1,245 +1,958 @@
-// Package app owns the docifier process's live, mutable runtime state:
-// which folders and Ollama models are configured, and the background
-// watcher that reacts when they change. CLI flags only seed this on first
-// run; after that, the settings UI is authoritative, and changes here take
-// effect immediately without a restart.
+// Package app owns docifier's live runtime state. Server-wide, that is the
+// Ollama and OCR clients and their models (set by flags). Per user, it is
+// where their scans arrive and where their archive is (a folder on the
+// server or in their ownCloud), the background watcher on the upload folder
+// and the archive indexer. Users change their folders in the UI and the
+// change applies at once, without a restart.
 package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 
 	"docifier/internal/index"
 	"docifier/internal/ocr"
 	"docifier/internal/ollama"
+	"docifier/internal/secret"
+	"docifier/internal/storage"
 	"docifier/internal/store"
 	"docifier/internal/watcher"
 )
 
-type App struct {
-	DB      *store.DB
-	Tracker *index.Tracker
-
-	// maxPages and renderDPI are static tuning knobs (CLI-flag only, like
-	// pipeline.Pipeline.Cfg) rather than part of the user-editable Settings,
-	// so they're set once here and never change at runtime.
-	maxPages  int
-	renderDPI float64
-
-	mu          sync.RWMutex
-	settings    store.Settings
-	client      *ollama.Client
-	ocrClient   *ocr.Client
-	watchCancel context.CancelFunc
-
-	// onNewFile is set once by main.go (to pipeline.Process) and invoked by
-	// the watcher for each stable new PDF. A func field, not a direct
-	// pipeline dependency, so this package doesn't need to import pipeline.
-	onNewFile func(ctx context.Context, path string)
-}
-
-// Bootstrap is the set of CLI-flag-derived values used only to seed
-// Settings the very first time the app runs (no settings row yet).
-type Bootstrap struct {
-	UploadDir   string
-	ArchiveDir  string
+// Models are the server-wide AI settings, the same for every user.
+type Models struct {
 	OllamaHost  string
 	OCRHost     string
 	VisionModel string
 	EmbedModel  string
-	MaxPages    int
-	RenderDPI   float64
 }
 
-// New loads settings from the database, seeding any still-empty fields from
-// boot (flags) on first run, and persisting the result.
-func New(db *store.DB, boot Bootstrap) (*App, error) {
-	s, err := db.GetSettings()
-	if err != nil {
-		return nil, fmt.Errorf("load settings: %w", err)
-	}
+// Options are the server-wide settings, fixed for the life of the process.
+type Options struct {
+	Models Models
 
-	seeded := s
-	if seeded.UploadDir == "" {
-		seeded.UploadDir = boot.UploadDir
+	// MaxPages and RenderDPI are static tuning knobs (CLI flags).
+	MaxPages  int
+	RenderDPI float64
+
+	// LocalRoot, if set, confines users' server-side folders to it, so a
+	// user can't point docifier at (and read) arbitrary server paths. With
+	// the placeholder {user} in it (/data/{user}) every user gets a root of
+	// their own and cannot see or use another's; without it all users share
+	// the one root and can see each other's folders. Empty means unrestricted.
+	LocalRoot string
+
+	// Box encrypts stored ownCloud credentials.
+	Box *secret.Box
+}
+
+type App struct {
+	DB *store.DB
+
+	opts      Options
+	client    *ollama.Client
+	ocrClient *ocr.Client
+
+	mu    sync.Mutex
+	users map[string]*UserState
+
+	// onNewFile is set once by main.go (to pipeline.Process) and invoked by
+	// the watchers for each stable new PDF. A func field, not a direct
+	// pipeline dependency, so this package doesn't need to import pipeline.
+	onNewFile func(ctx context.Context, user, rel string)
+}
+
+func New(db *store.DB, opts Options) (*App, error) {
+	if opts.Box == nil {
+		return nil, errors.New("app needs a secret box to store credentials")
 	}
-	if seeded.ArchiveDir == "" {
-		seeded.ArchiveDir = boot.ArchiveDir
-	}
-	if seeded.OllamaHost == "" {
-		seeded.OllamaHost = boot.OllamaHost
-	}
-	if seeded.OCRHost == "" {
-		seeded.OCRHost = boot.OCRHost
-	}
-	if seeded.VisionModel == "" {
-		seeded.VisionModel = boot.VisionModel
-	}
-	if seeded.EmbedModel == "" {
-		seeded.EmbedModel = boot.EmbedModel
-	}
-	if seeded != s {
-		if err := db.SaveSettings(seeded); err != nil {
-			return nil, fmt.Errorf("save seeded settings: %w", err)
+	if opts.LocalRoot != "" && !strings.Contains(opts.LocalRoot, UserPlaceholder) {
+		root, err := filepath.Abs(opts.LocalRoot)
+		if err != nil {
+			return nil, err
 		}
+		opts.LocalRoot = resolveExisting(root)
 	}
-
-	a := &App{
+	return &App{
 		DB:        db,
-		Tracker:   &index.Tracker{},
-		maxPages:  boot.MaxPages,
-		renderDPI: boot.RenderDPI,
-		settings:  seeded,
-		client:    ollama.New(seeded.OllamaHost),
-		ocrClient: ocr.New(seeded.OCRHost),
-	}
-	return a, nil
+		opts:      opts,
+		client:    ollama.New(opts.Models.OllamaHost),
+		ocrClient: ocr.New(opts.Models.OCRHost),
+		users:     map[string]*UserState{},
+	}, nil
 }
 
 // SetHandler registers the callback invoked for every new, stable PDF.
-// Must be called before Reconcile/Start.
-func (a *App) SetHandler(f func(ctx context.Context, path string)) {
+// Must be called before Start.
+func (a *App) SetHandler(f func(ctx context.Context, user, rel string)) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.onNewFile = f
 }
 
-// Reprocess re-runs document processing for an existing file path — the
-// same entry point the watcher uses for a brand new file — so a failed
-// document can be retried without restarting the app or touching the file.
-// No-op if no handler has been registered yet.
-func (a *App) Reprocess(ctx context.Context, path string) {
-	a.mu.RLock()
-	handler := a.onNewFile
-	a.mu.RUnlock()
-	if handler != nil {
-		handler(ctx, path)
-	}
-}
-
-// Settings returns a copy of the current live settings.
-func (a *App) Settings() store.Settings {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.settings
-}
-
-// Client returns the Ollama client for the current OllamaHost.
-func (a *App) Client() *ollama.Client {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.client
-}
-
-// OCRClient returns the OCR sidecar client for the current OCRHost.
-func (a *App) OCRClient() *ocr.Client {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.ocrClient
-}
-
-// Start applies the current settings for the first time: begins watching
-// the upload folder and kicks off archive indexing, if configured.
-func (a *App) Start() {
-	a.reconcileWatcher()
-	a.maybeIndex()
-}
-
-// Update validates and persists new settings, then applies whatever
-// actually changed (restarting the watcher on a new upload folder,
-// rebuilding the Ollama client on a new host, re-indexing on a new archive
-// folder) — all without a process restart.
-func (a *App) Update(next store.Settings) error {
-	if next.UploadDir != "" {
-		if err := os.MkdirAll(next.UploadDir, 0o755); err != nil {
-			return fmt.Errorf("upload folder: %w", err)
-		}
-	}
-	if next.ArchiveDir != "" {
-		info, err := os.Stat(next.ArchiveDir)
-		if err != nil || !info.IsDir() {
-			return fmt.Errorf("archive folder does not exist: %s", next.ArchiveDir)
-		}
-	}
-
-	if err := a.DB.SaveSettings(next); err != nil {
-		return fmt.Errorf("save settings: %w", err)
-	}
-
+// Reprocess re-runs document processing for a file in a user's upload
+// folder — the same entry point the watcher uses for a brand new file — so
+// a failed document can be retried without restarting the app or touching
+// the file. No-op if no handler has been registered yet.
+func (a *App) Reprocess(ctx context.Context, user, rel string) {
 	a.mu.Lock()
-	prev := a.settings
-	a.settings = next
-	if prev.OllamaHost != next.OllamaHost {
-		a.client = ollama.New(next.OllamaHost)
-	}
-	if prev.OCRHost != next.OCRHost {
-		a.ocrClient = ocr.New(next.OCRHost)
-	}
+	handler := a.onNewFile
 	a.mu.Unlock()
-
-	if prev.UploadDir != next.UploadDir {
-		a.reconcileWatcher()
+	if handler != nil {
+		handler(ctx, user, rel)
 	}
-	if prev.ArchiveDir != next.ArchiveDir {
-		a.maybeIndex()
-	}
-	return nil
 }
 
-func (a *App) maybeIndex() {
-	a.SyncArchive()
+func (a *App) Models() Models         { return a.opts.Models }
+func (a *App) Client() *ollama.Client { return a.client }
+func (a *App) OCRClient() *ocr.Client { return a.ocrClient }
+func (a *App) MaxPages() int          { return a.opts.MaxPages }
+func (a *App) RenderDPI() float64     { return a.opts.RenderDPI }
+
+// UserPlaceholder in Options.LocalRoot stands for the username.
+const UserPlaceholder = "{user}"
+
+// LocalRootFor returns the folder user's server-side folders must be inside,
+// or "" if they may use any. A per-user root is created when it does not
+// exist yet, so the folder picker has somewhere to start.
+func (a *App) LocalRootFor(user string) (string, error) {
+	if a.opts.LocalRoot == "" {
+		return "", nil
+	}
+	if !strings.Contains(a.opts.LocalRoot, UserPlaceholder) {
+		return a.opts.LocalRoot, nil
+	}
+	root, err := filepath.Abs(strings.ReplaceAll(a.opts.LocalRoot, UserPlaceholder, user))
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return "", fmt.Errorf("create %s: %w", root, err)
+	}
+	return resolveExisting(root), nil
 }
 
-// SyncArchive kicks off a background archive re-index with the current
-// settings, unless one is already running (see index.Tracker.Start) or no
-// archive folder is configured. It's how both an archive-folder change and
-// the review UI's manual "sync" button trigger indexing.
-func (a *App) SyncArchive() bool {
-	s := a.Settings()
-	if s.ArchiveDir == "" {
+// Start begins watching and indexing for each of the given users that has
+// finished setting up.
+func (a *App) Start(users []string) {
+	for _, name := range users {
+		a.User(name).start()
+	}
+}
+
+// User returns the runtime state of a user, creating it from their saved
+// settings on first use.
+func (a *App) User(name string) *UserState {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if u, ok := a.users[name]; ok {
+		return u
+	}
+	u := &UserState{app: a, name: name, Tracker: &index.Tracker{}}
+	if s, err := a.DB.GetUserSettings(name); err != nil {
+		log.Printf("load settings of %s: %v", name, err)
+	} else {
+		u.settings = s
+		u.openFolders()
+	}
+	a.users[name] = u
+	return u
+}
+
+// UserState is one user's runtime: settings, the two folders opened from
+// them, the watcher and the archive indexer.
+type UserState struct {
+	app     *App
+	name    string
+	Tracker *index.Tracker
+
+	mu          sync.RWMutex
+	settings    store.UserSettings
+	upload      storage.FS
+	archive     storage.FS
+	openErr     error
+	watchCancel context.CancelFunc
+}
+
+func (u *UserState) Name() string { return u.name }
+
+// Settings returns the user's saved settings.
+func (u *UserState) Settings() store.UserSettings {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.settings
+}
+
+// Upload returns the upload folder, or nil if it isn't set up or can't be
+// opened right now (see Problem).
+func (u *UserState) Upload() storage.FS {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.upload
+}
+
+// Archive returns the archive folder, or nil if it isn't set up or can't be
+// opened right now (see Problem).
+func (u *UserState) Archive() storage.FS {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.archive
+}
+
+// Problem describes why a configured folder could not be opened, or "".
+func (u *UserState) Problem() string {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	if u.openErr == nil {
+		return ""
+	}
+	return u.openErr.Error()
+}
+
+// Configured reports whether both folders are set up and usable.
+func (u *UserState) Configured() bool {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.settings.Configured() && u.upload != nil && u.archive != nil
+}
+
+// conn returns the ownCloud connection from settings, decrypting the password.
+func (a *App) conn(s store.UserSettings) (storage.Conn, error) {
+	pass, err := a.opts.Box.Open(s.OwnCloudPasswordEnc)
+	if err != nil {
+		return storage.Conn{}, fmt.Errorf("ownCloud password: %w", err)
+	}
+	return storage.Conn{URL: s.OwnCloudURL, Username: s.OwnCloudUser, Password: pass}, nil
+}
+
+// maxFolders is how many upload folders, and how many archive folders, one
+// user can have.
+const maxFolders = 10
+
+// SetupWarning says what is missing before anything is processed, or "" when
+// both kinds of folder are set up. (It goes by the saved settings, not by
+// whether the folders can be reached right now; see Problem for that.)
+func SetupWarning(s store.UserSettings) string {
+	switch {
+	case len(s.Uploads) == 0 && len(s.Archives) == 0:
+		return "No upload or archive folders are set up yet, so nothing will be processed. Add at least one upload folder and one archive folder."
+	case len(s.Uploads) == 0:
+		return "No upload folder is set up yet, so nothing will be processed. Add at least one upload folder. (Your archive is indexed already.)"
+	case len(s.Archives) == 0:
+		return "No archive folder is set up yet, so nothing will be processed. Add at least one archive folder."
+	}
+	return ""
+}
+
+// folderNames returns the name each folder is shown under (see
+// storage.MountNames). Folders saved by the version with one folder of each
+// kind have none yet; the names are then made up from their paths.
+func folderNames(list []store.Folder) []string {
+	nf := make([]storage.NamedFolder, len(list))
+	for i, f := range list {
+		nf[i] = storage.NamedFolder{Name: f.Name, Path: f.Path}
+	}
+	names, err := storage.MountNames(nf)
+	if err != nil {
+		// A name that was valid when saved can't have become invalid; if the
+		// database was edited by hand, fall back to names made up from paths.
+		for i := range nf {
+			nf[i].Name = ""
+		}
+		names, _ = storage.MountNames(nf)
+	}
+	return names
+}
+
+// folderRefs describes a list of folders for storage.NewRemap: their names
+// and what they really are, worked out from the settings alone (no folder
+// needs to be reachable).
+func folderRefs(list []store.Folder, conn storage.Conn) []storage.MountRef {
+	names := folderNames(list)
+	refs := make([]storage.MountRef, len(list))
+	for i, f := range list {
+		refs[i] = storage.MountRef{Name: names[i], Identity: folderIdentity(f, conn)}
+	}
+	return refs
+}
+
+// folderIdentity is what a folder is, independent of its name.
+func folderIdentity(f store.Folder, conn storage.Conn) string {
+	if f.Kind == storage.KindOwnCloud {
+		if d, err := storage.NewDAV(conn, f.Path); err == nil {
+			return d.Identity()
+		}
+		return "dav:" + conn.Username + "@" + conn.URL + "/" + f.Path
+	}
+	abs, err := filepath.Abs(f.Path)
+	if err != nil {
+		abs = f.Path
+	}
+	return "local:" + resolveExisting(abs)
+}
+
+// sameFolders reports whether two lists are the same folders under the same
+// names (the order does not matter).
+func sameFolders(a, b []storage.MountRef) bool {
+	if len(a) != len(b) {
 		return false
 	}
-	return a.Tracker.Start(a.DB, a.Client(), a.OCRClient(), s.EmbedModel, a.maxPages, a.renderDPI, s.ArchiveDir)
+	seen := map[storage.MountRef]int{}
+	for _, m := range a {
+		seen[m]++
+	}
+	for _, m := range b {
+		if seen[m] == 0 {
+			return false
+		}
+		seen[m]--
+	}
+	return true
 }
 
-func (a *App) reconcileWatcher() {
-	a.mu.Lock()
-	if a.watchCancel != nil {
-		a.watchCancel()
-		a.watchCancel = nil
+// tree makes one tree of a user's folders: the folder itself when there is
+// one, otherwise a union showing each under its name. count is how many
+// folders are configured, whether or not they could all be opened: a user
+// with two archives gets prefixed paths even while one drive is away, so
+// paths mean the same thing throughout.
+func tree(names []string, opened map[int]storage.FS, count int) (storage.FS, error) {
+	if len(opened) == 0 {
+		return nil, nil
 	}
-	dir := a.settings.UploadDir
-	handler := a.onNewFile
-	a.mu.Unlock()
+	if count == 1 {
+		return opened[0], nil
+	}
+	mounts := make([]storage.Mount, 0, len(opened))
+	for i := 0; i < count; i++ {
+		if f, ok := opened[i]; ok {
+			mounts = append(mounts, storage.Mount{Name: names[i], FS: f})
+		}
+	}
+	return storage.NewUnion(mounts)
+}
 
-	if dir == "" || handler == nil {
+// openFolders (re)builds the upload and archive trees from the saved
+// settings. A folder that can't be opened is left out and the reason kept,
+// rather than failing the whole app: a drive may just not be mounted yet.
+func (u *UserState) openFolders() {
+	u.upload, u.archive, u.openErr = nil, nil, nil
+	s := u.settings
+	if len(s.Uploads) == 0 && len(s.Archives) == 0 {
 		return
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		log.Printf("create upload dir %s: %v", dir, err)
+	conn, err := u.app.conn(s)
+	if err != nil {
+		u.openErr = err
+		return
+	}
+
+	var errs []string
+	open := func(role string, list []store.Folder) storage.FS {
+		names := folderNames(list)
+		opened := map[int]storage.FS{}
+		for i, f := range list {
+			fs, err := u.app.openFolder(u.name, f.Kind, f.Path, conn)
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("%s folder %q: %v", role, names[i], err))
+				continue
+			}
+			opened[i] = fs
+		}
+		t, err := tree(names, opened, len(list))
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s folders: %v", role, err))
+		}
+		return t
+	}
+	u.upload = open("upload", s.Uploads)
+	u.archive = open("archive", s.Archives)
+	if len(errs) > 0 {
+		u.openErr = errors.New(strings.Join(errs, "; "))
+	}
+}
+
+// openFolder opens one configured folder, enforcing LocalRoot.
+func (a *App) openFolder(user, kind, folder string, conn storage.Conn) (storage.FS, error) {
+	if kind == storage.KindLocal {
+		abs, err := a.checkLocal(user, folder)
+		if err != nil {
+			return nil, err
+		}
+		return storage.NewLocal(abs)
+	}
+	return storage.Open(kind, folder, conn)
+}
+
+// checkLocal makes a configured server path absolute and, when a LocalRoot
+// is set, makes sure it lies inside it (symlinks resolved).
+func (a *App) checkLocal(user, folder string) (string, error) {
+	folder = strings.TrimSpace(folder)
+	if folder == "" {
+		return "", errors.New("choose a folder")
+	}
+	abs, err := filepath.Abs(folder)
+	if err != nil {
+		return "", err
+	}
+	root, err := a.LocalRootFor(user)
+	if err != nil {
+		return "", err
+	}
+	if root == "" {
+		return abs, nil
+	}
+	if !within(root, resolveExisting(abs)) {
+		return "", fmt.Errorf("folders must be inside %s", root)
+	}
+	return abs, nil
+}
+
+// inside reports whether the tree identified by a is the tree b or lies
+// inside it (identities are "kind:location" strings, see storage.FS).
+func inside(a, b string) bool {
+	b = strings.TrimSuffix(b, "/")
+	return a == b || strings.HasPrefix(a, b+"/")
+}
+
+// within reports whether path is root or inside it.
+func within(root, path string) bool {
+	if path == root {
+		return true
+	}
+	return strings.HasPrefix(path, strings.TrimSuffix(root, string(filepath.Separator))+string(filepath.Separator))
+}
+
+// resolveExisting resolves symlinks in the part of path that exists and
+// keeps the rest as is, so a folder that is about to be created is judged by
+// where it would really end up.
+func resolveExisting(path string) string {
+	existing, rest := path, ""
+	for {
+		if real, err := filepath.EvalSymlinks(existing); err == nil {
+			return filepath.Join(real, rest)
+		}
+		parent := filepath.Dir(existing)
+		if parent == existing {
+			return path
+		}
+		rest = filepath.Join(filepath.Base(existing), rest)
+		existing = parent
+	}
+}
+
+func (u *UserState) start() {
+	if p := u.Problem(); p != "" {
+		log.Printf("user %s: %s", u.name, p)
+	}
+	// Scans are only processed once there are folders of both kinds; an
+	// archive is indexed as soon as there is one.
+	u.reconcileWatcher()
+	u.SyncArchive()
+}
+
+// SyncArchive starts a background re-index of the user's archive unless one
+// is already running or no archive is set up. It's how both an archive
+// change and the review UI's manual "sync" button trigger indexing.
+func (u *UserState) SyncArchive() bool {
+	archive := u.Archive()
+	if archive == nil {
+		return false
+	}
+	m := u.app.opts.Models
+	return u.Tracker.Start(u.app.DB, u.name, u.app.client, u.app.ocrClient, m.EmbedModel, u.app.opts.MaxPages, u.app.opts.RenderDPI, archive)
+}
+
+// watching reports whether the upload watcher is running.
+func (u *UserState) watching() bool {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.watchCancel != nil
+}
+
+// reconcileWatcher (re)starts the watcher on the current upload folder.
+func (u *UserState) reconcileWatcher() {
+	u.mu.Lock()
+	if u.watchCancel != nil {
+		u.watchCancel()
+		u.watchCancel = nil
+	}
+	upload := u.upload
+	configured := u.settings.Configured() && u.upload != nil && u.archive != nil
+	u.mu.Unlock()
+
+	a := u.app
+	a.mu.Lock()
+	handler := a.onNewFile
+	a.mu.Unlock()
+	if !configured || handler == nil {
 		return
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	a.mu.Lock()
-	a.watchCancel = cancel
-	a.mu.Unlock()
+	u.mu.Lock()
+	u.watchCancel = cancel
+	u.mu.Unlock()
 
 	go func() {
-		log.Printf("watching %s for new PDFs", dir)
-		if err := watcher.Run(ctx, dir, func(path string) {
-			// A rejected file stays in the upload folder; the watcher's
-			// startup scan must not quietly bring it back. Only a manual
-			// Reprocess (which calls the handler directly) does.
-			if status, err := a.DB.PendingStatus(path); err == nil && status == "rejected" {
+		log.Printf("watching %s's upload folder (%s) for new PDFs", u.name, upload.Kind())
+		if err := watcher.Run(ctx, upload, func(rel string) {
+			// A file that already has a suggestion, or that was rejected,
+			// stays in the upload folder. The watcher's scan after a restart
+			// or a change of folders must not run the models on it again (or
+			// bring a rejected file back); only a manual Reprocess, which
+			// calls the handler directly, does.
+			if status, err := a.DB.PendingStatus(u.name, rel); err == nil && (status == "rejected" || status == "pending") {
 				return
 			}
-			handler(context.Background(), path)
+			handler(context.Background(), u.name, rel)
 		}); err != nil {
-			log.Printf("watcher for %s stopped: %v", dir, err)
+			log.Printf("watcher for %s stopped: %v", u.name, err)
 		}
 	}()
+}
+
+// FolderInput is one folder as a user submits it. For a folder in ownCloud,
+// Path is relative to the ownCloud URL. Name is what the folder is called when
+// there are several; leave it empty to use the last part of the path.
+type FolderInput struct {
+	Kind string
+	Path string
+	Name string
+}
+
+// SettingsInput is what a user submits to change their folders: any number
+// of upload folders and of archive folders. An empty OwnCloudPassword keeps
+// the stored one.
+type SettingsInput struct {
+	Uploads  []FolderInput
+	Archives []FolderInput
+
+	OwnCloudURL      string
+	OwnCloudUser     string
+	OwnCloudPassword string
+}
+
+func validKind(k string) bool { return k == storage.KindLocal || k == storage.KindOwnCloud }
+
+// resolveConn builds the ownCloud connection for a submitted form. A blank
+// password keeps the stored one only while URL and username are unchanged,
+// so the stored password can never be sent to a server the user just typed
+// in without them entering it again.
+func (a *App) resolveConn(stored store.UserSettings, url, user, password string) (storage.Conn, error) {
+	conn := storage.Conn{URL: strings.TrimSpace(url), Username: strings.TrimSpace(user), Password: password}
+	if password != "" {
+		return conn, nil
+	}
+	if conn.URL == stored.OwnCloudURL && conn.Username == stored.OwnCloudUser && stored.OwnCloudPasswordEnc != "" {
+		old, err := a.opts.Box.Open(stored.OwnCloudPasswordEnc)
+		if err != nil {
+			return conn, err
+		}
+		conn.Password = old
+	}
+	return conn, nil
+}
+
+// checkFolderList validates one list of submitted folders and returns them
+// as stored folders with their final names.
+func checkFolderList(role string, in []FolderInput) ([]store.Folder, error) {
+	// A row with no path is "no folder yet", not a folder: it is skipped, so a
+	// form with blank rows (or none) just means nothing is set up for that
+	// kind, and nothing is processed until both kinds have a folder. The top
+	// of an ownCloud account is written "/".
+	var rows []FolderInput
+	for _, f := range in {
+		f.Kind, f.Path, f.Name = strings.TrimSpace(f.Kind), strings.TrimSpace(f.Path), strings.TrimSpace(f.Name)
+		if f.Path != "" {
+			rows = append(rows, f)
+		}
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	if len(rows) > maxFolders {
+		return nil, fmt.Errorf("at most %d %s folders", maxFolders, role)
+	}
+	named := make([]storage.NamedFolder, len(rows))
+	out := make([]store.Folder, len(rows))
+	for i, f := range rows {
+		if !validKind(f.Kind) {
+			return nil, fmt.Errorf("%s folder %d: choose whether it is on the server or in ownCloud", role, i+1)
+		}
+		named[i] = storage.NamedFolder{Name: f.Name, Path: f.Path}
+		out[i] = store.Folder{Kind: f.Kind, Path: f.Path}
+	}
+	names, err := storage.MountNames(named)
+	if err != nil {
+		return nil, fmt.Errorf("%s folders: %w", role, err)
+	}
+	for i := range out {
+		out[i].Name = names[i]
+	}
+	return out, nil
+}
+
+// UpdateSettings validates, saves and applies a user's folder settings: every
+// folder must be reachable (upload folders are created if missing, archives
+// must exist) and none may overlap in a way that would make scans look
+// already filed. What was stored under the old folders (the search index, the
+// queue, undo history, past corrections) is re-mapped to the new ones, so
+// adding or removing a folder does not mean re-reading the others; the
+// watcher restarts if the upload folders changed, and the archive is indexed
+// again for anything new.
+func (a *App) UpdateSettings(ctx context.Context, user string, in SettingsInput) (store.UserSettings, error) {
+	u := a.User(user)
+	cur := u.Settings()
+
+	uploads, err := checkFolderList("upload", in.Uploads)
+	if err != nil {
+		return cur, err
+	}
+	archives, err := checkFolderList("archive", in.Archives)
+	if err != nil {
+		return cur, err
+	}
+
+	usesOwnCloud := false
+	for _, f := range append(append([]store.Folder(nil), uploads...), archives...) {
+		if f.Kind == storage.KindOwnCloud {
+			usesOwnCloud = true
+		}
+	}
+	// The ownCloud connection can be saved before any folder is chosen: it is
+	// kept whenever it is filled in, and checked right away.
+	wantsConn := usesOwnCloud || strings.TrimSpace(in.OwnCloudURL) != "" || strings.TrimSpace(in.OwnCloudUser) != "" || in.OwnCloudPassword != ""
+	var conn storage.Conn
+	if wantsConn {
+		conn, err = a.resolveConn(cur, in.OwnCloudURL, in.OwnCloudUser, in.OwnCloudPassword)
+		if err != nil {
+			return cur, err
+		}
+		if conn.URL == "" || conn.Username == "" || conn.Password == "" {
+			return cur, errors.New("enter the ownCloud URL, username and app password")
+		}
+		if !usesOwnCloud {
+			root, err := storage.NewDAV(conn, "")
+			if err != nil {
+				return cur, err
+			}
+			if err := root.Ping(ctx); err != nil {
+				return cur, fmt.Errorf("ownCloud: %w", err)
+			}
+		}
+	}
+
+	prepare := func(role string, list []store.Folder, prep func(context.Context, string, string, string, storage.Conn) (storage.FS, error)) (map[int]storage.FS, error) {
+		opened := map[int]storage.FS{}
+		for i, f := range list {
+			fs, err := prep(ctx, user, f.Kind, f.Path, conn)
+			if err != nil {
+				return nil, fmt.Errorf("%s folder %q: %w", role, f.Name, err)
+			}
+			opened[i] = fs
+		}
+		return opened, nil
+	}
+	upFS, err := prepare("upload", uploads, a.prepareUpload)
+	if err != nil {
+		return cur, err
+	}
+	arFS, err := prepare("archive", archives, a.prepareArchive)
+	if err != nil {
+		return cur, err
+	}
+	if err := checkOverlaps(uploads, upFS, archives, arFS); err != nil {
+		return cur, err
+	}
+
+	upTree, err := tree(names(uploads), upFS, len(uploads))
+	if err != nil {
+		return cur, err
+	}
+	arTree, err := tree(names(archives), arFS, len(archives))
+	if err != nil {
+		return cur, err
+	}
+
+	next := store.UserSettings{Uploads: uploads, Archives: archives}
+	if wantsConn {
+		enc, err := a.opts.Box.Seal(conn.Password)
+		if err != nil {
+			return cur, err
+		}
+		next.OwnCloudURL, next.OwnCloudUser, next.OwnCloudPasswordEnc = conn.URL, conn.Username, enc
+	}
+
+	// What the folders were, for re-mapping what is stored under them.
+	oldConn, _ := a.conn(cur)
+	oldUp, oldAr := folderRefs(cur.Uploads, oldConn), folderRefs(cur.Archives, oldConn)
+	newUp, newAr := folderRefs(next.Uploads, conn), folderRefs(next.Archives, conn)
+	uploadsChanged, archivesChanged := !sameFolders(oldUp, newUp), !sameFolders(oldAr, newAr)
+
+	// Save the new paths in the database first, so a failure leaves the old
+	// settings and the old paths consistent with each other.
+	if err := a.DB.SaveUserSettings(user, next); err != nil {
+		return cur, fmt.Errorf("save settings: %w", err)
+	}
+	// Each side is re-mapped only if there was something before to map from
+	// (a user who has only just chosen their first folders has nothing stored).
+	keep := func(p string) (string, bool) { return p, true }
+	upRemap, arRemap := store.Remap(keep), store.Remap(keep)
+	if len(oldUp) > 0 {
+		upRemap = storage.NewRemap(oldUp, newUp)
+	}
+	if len(oldAr) > 0 {
+		arRemap = storage.NewRemap(oldAr, newAr)
+		if archivesChanged {
+			if err := a.DB.RemapCatalog(user, arRemap); err != nil {
+				log.Printf("remap catalog of %s: %v", user, err)
+			}
+			if err := a.DB.RemapCorrections(user, arRemap); err != nil {
+				log.Printf("remap corrections of %s: %v", user, err)
+			}
+		}
+	}
+	if (uploadsChanged && len(oldUp) > 0) || (archivesChanged && len(oldAr) > 0) {
+		if err := a.DB.RemapPending(user, upRemap, arRemap); err != nil {
+			log.Printf("remap queue of %s: %v", user, err)
+		}
+	}
+
+	u.mu.Lock()
+	u.settings = next
+	u.upload, u.archive, u.openErr = upTree, arTree, nil
+	u.mu.Unlock()
+
+	credsChanged := oldConn != conn
+	// Watch exactly when both kinds of folder are there (reconcileWatcher
+	// stops watching otherwise): restart if the upload folders or their login
+	// changed, or if watching should now be on (or off) and is not.
+	if uploadsChanged || (credsChanged && containsKind(next.Uploads, storage.KindOwnCloud)) || next.Configured() != u.watching() {
+		u.reconcileWatcher()
+	}
+	if archivesChanged || (credsChanged && containsKind(next.Archives, storage.KindOwnCloud)) {
+		u.SyncArchive()
+	}
+	return next, nil
+}
+
+func names(list []store.Folder) []string {
+	out := make([]string, len(list))
+	for i, f := range list {
+		out[i] = f.Name
+	}
+	return out
+}
+
+func containsKind(list []store.Folder, kind string) bool {
+	for _, f := range list {
+		if f.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// checkOverlaps refuses sets of folders that would confuse the app:
+//   - the same folder twice;
+//   - an upload folder that is, or is inside, an archive folder (new scans
+//     would be indexed as already filed);
+//   - archive folders inside one another (their files would be indexed twice).
+func checkOverlaps(uploads []store.Folder, upFS map[int]storage.FS, archives []store.Folder, arFS map[int]storage.FS) error {
+	for i := range uploads {
+		for j := i + 1; j < len(uploads); j++ {
+			if upFS[i].Identity() == upFS[j].Identity() {
+				return fmt.Errorf("the upload folders %q and %q are the same folder", uploads[i].Name, uploads[j].Name)
+			}
+		}
+	}
+	for i := range archives {
+		for j := i + 1; j < len(archives); j++ {
+			a, b := arFS[i].Identity(), arFS[j].Identity()
+			if inside(a, b) || inside(b, a) {
+				return fmt.Errorf("the archive folders %q and %q must not contain each other: their files would be indexed twice", archives[i].Name, archives[j].Name)
+			}
+		}
+	}
+	for i := range uploads {
+		for j := range archives {
+			if inside(upFS[i].Identity(), arFS[j].Identity()) {
+				return fmt.Errorf("the upload folder %q must not be the archive folder %q or inside it: new scans would be indexed as already filed", uploads[i].Name, archives[j].Name)
+			}
+		}
+	}
+	return nil
+}
+
+// prepareUpload opens an upload folder, creating it if it doesn't exist.
+func (a *App) prepareUpload(ctx context.Context, user, kind, folder string, conn storage.Conn) (storage.FS, error) {
+	if kind == storage.KindLocal {
+		abs, err := a.checkLocal(user, folder)
+		if err != nil {
+			return nil, err
+		}
+		if err := mkdirAll(abs); err != nil {
+			return nil, err
+		}
+		return storage.NewLocal(abs)
+	}
+	root, err := storage.NewDAV(conn, "")
+	if err != nil {
+		return nil, err
+	}
+	if err := root.Ping(ctx); err != nil {
+		return nil, err
+	}
+	if folder != "" {
+		if err := root.MkdirAll(ctx, folder); err != nil {
+			return nil, err
+		}
+	}
+	return storage.NewDAV(conn, folder)
+}
+
+// prepareArchive opens an archive folder, which must already exist.
+func (a *App) prepareArchive(ctx context.Context, user, kind, folder string, conn storage.Conn) (storage.FS, error) {
+	if kind == storage.KindLocal {
+		abs, err := a.checkLocal(user, folder)
+		if err != nil {
+			return nil, err
+		}
+		f, err := storage.NewLocal(abs)
+		if err != nil {
+			return nil, fmt.Errorf("%s does not exist or is not a folder", abs)
+		}
+		return f, nil
+	}
+	f, err := storage.NewDAV(conn, folder)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Ping(ctx); err != nil {
+		if errors.Is(err, storage.ErrNotExist) {
+			return nil, fmt.Errorf("%q does not exist in ownCloud", folder)
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+// BrowseResult is one level of the folder picker.
+type BrowseResult struct {
+	Path    string
+	Parent  string
+	Entries []BrowseEntry
+}
+
+type BrowseEntry struct {
+	Name string
+	Path string
+}
+
+// BrowseInput selects what to list: a folder on the server, or a folder in
+// ownCloud reached with the given (possibly not yet saved) connection.
+type BrowseInput struct {
+	Kind             string
+	Path             string
+	OwnCloudURL      string
+	OwnCloudUser     string
+	OwnCloudPassword string
+}
+
+// Browse lists the subfolders of a folder for the folder picker. Folders on
+// the server are listed with absolute paths (and confined to LocalRoot, if
+// set); ownCloud folders with paths relative to the ownCloud URL.
+func (a *App) Browse(ctx context.Context, user string, in BrowseInput) (BrowseResult, error) {
+	switch in.Kind {
+	case storage.KindLocal:
+		return a.browseLocal(ctx, user, in.Path)
+	case storage.KindOwnCloud:
+		conn, err := a.resolveConn(a.User(user).Settings(), in.OwnCloudURL, in.OwnCloudUser, in.OwnCloudPassword)
+		if err != nil {
+			return BrowseResult{}, err
+		}
+		if conn.URL == "" || conn.Username == "" || conn.Password == "" {
+			return BrowseResult{}, errors.New("enter the ownCloud URL, username and app password first")
+		}
+		return browseTree(ctx, func() (storage.FS, error) { return storage.NewDAV(conn, "") }, strings.Trim(in.Path, "/"), "")
+	}
+	return BrowseResult{}, errors.New("unknown storage kind")
+}
+
+func (a *App) browseLocal(ctx context.Context, user, reqPath string) (BrowseResult, error) {
+	confined, err := a.LocalRootFor(user)
+	if err != nil {
+		return BrowseResult{}, err
+	}
+	root := confined
+	if root == "" {
+		root = string(filepath.Separator)
+	}
+	if strings.TrimSpace(reqPath) == "" {
+		reqPath = root
+	}
+	abs, err := filepath.Abs(reqPath)
+	if err != nil {
+		return BrowseResult{}, err
+	}
+	abs = resolveExisting(abs)
+	if confined != "" && !within(root, abs) {
+		return BrowseResult{}, fmt.Errorf("folders must be inside %s", root)
+	}
+	rel, err := filepath.Rel(root, abs)
+	if err != nil {
+		return BrowseResult{}, err
+	}
+	if rel == "." {
+		rel = ""
+	}
+	return browseTree(ctx, func() (storage.FS, error) { return storage.NewLocal(root) }, filepath.ToSlash(rel), root)
+}
+
+// browseTree lists the folders in dir of a tree. For a tree on the server,
+// base is its absolute root and result paths are absolute; otherwise paths
+// stay relative.
+func browseTree(ctx context.Context, open func() (storage.FS, error), dir, base string) (BrowseResult, error) {
+	f, err := open()
+	if err != nil {
+		return BrowseResult{}, err
+	}
+	dir, err = storage.Clean(dir)
+	if err != nil {
+		return BrowseResult{}, err
+	}
+	entries, err := f.List(ctx, dir)
+	if err != nil {
+		return BrowseResult{}, fmt.Errorf("not a folder: %w", err)
+	}
+
+	display := func(rel string) string {
+		if base == "" {
+			return rel
+		}
+		return filepath.Join(base, filepath.FromSlash(rel))
+	}
+
+	res := BrowseResult{Path: display(dir), Entries: []BrowseEntry{}}
+	if dir != "" {
+		parent := ""
+		if i := strings.LastIndex(dir, "/"); i >= 0 {
+			parent = dir[:i]
+		}
+		res.Parent = display(parent)
+	}
+	for _, e := range entries {
+		if !e.IsDir || storage.IsHidden(e.Name) {
+			continue
+		}
+		res.Entries = append(res.Entries, BrowseEntry{Name: e.Name, Path: display(storage.Join(dir, e.Name))})
+	}
+	sortEntries(res.Entries)
+	return res, nil
 }

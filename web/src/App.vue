@@ -1,12 +1,34 @@
 <script setup>
-import { onMounted } from 'vue'
-import { RouterLink, RouterView, useRoute } from 'vue-router'
-import SettingsPage from './views/SettingsPage.vue'
-import { settingsState, refreshSettings } from './settingsStore.js'
+import { watch } from 'vue'
+import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
+import { settingsState, refreshSettings, resetSettings } from './settingsStore.js'
+import { authState, logOut } from './authStore.js'
 
 const route = useRoute()
+const router = useRouter()
 
-onMounted(refreshSettings)
+// Load the user's own settings once they are logged in; forget them when
+// they log out, so the next person to log in doesn't see them.
+watch(
+  () => authState.user,
+  (user, previous) => {
+    if (user) {
+      refreshSettings()
+    } else {
+      resetSettings()
+      // The session ended (log out, or the server dropped it): go to the login.
+      if (previous && !route.meta.public) {
+        router.push({ name: 'login', query: route.fullPath !== '/' ? { redirect: route.fullPath } : {} })
+      }
+    }
+  },
+  { immediate: true },
+)
+
+async function doLogout() {
+  await logOut()
+  router.push({ name: 'login' })
+}
 </script>
 
 <template>
@@ -21,19 +43,22 @@ onMounted(refreshSettings)
           </svg>
           <span>Docifier</span>
         </div>
-        <nav v-if="settingsState.configured">
+        <nav v-if="authState.user">
           <RouterLink to="/" class="nav-link">Review queue</RouterLink>
           <RouterLink to="/archive" class="nav-link">Archive</RouterLink>
           <RouterLink to="/settings" class="nav-link">Settings</RouterLink>
         </nav>
+        <div v-if="authState.user" class="account">
+          <span class="username" :title="`Logged in as ${authState.user}`">{{ authState.user }}</span>
+          <button type="button" class="btn btn-sm" @click="doLogout">Log out</button>
+        </div>
       </div>
     </header>
     <main class="container" :class="{ wide: route.meta.wide }">
-      <!-- Not configured yet (no upload/archive folder set): show the
-           setup wizard full-screen regardless of the URL, until the
-           required settings are saved. -->
-      <SettingsPage v-if="settingsState.loaded && !settingsState.configured" />
-      <RouterView v-else-if="settingsState.loaded" v-slot="{ Component }">
+      <!-- The login and password pages need neither a login nor settings. -->
+      <RouterView v-if="route.meta.public" />
+      <!-- (Without folders the pages themselves say so and point to Settings.) -->
+      <RouterView v-else-if="authState.user && settingsState.loaded" v-slot="{ Component }">
         <Transition name="fade" mode="out-in">
           <component :is="Component" />
         </Transition>
@@ -63,6 +88,22 @@ onMounted(refreshSettings)
   display: flex;
   align-items: center;
   justify-content: space-between;
+}
+
+.account {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-left: 1rem;
+}
+
+.username {
+  font-size: 0.85rem;
+  color: var(--text-muted);
+  max-width: 10rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .topbar-inner.wide {

@@ -25,7 +25,7 @@ func TestStartGuardsAgainstConcurrentRuns(t *testing.T) {
 	tr.status.Running = true
 	tr.mu.Unlock()
 
-	if started := tr.Start(nil, nil, nil, "", 0, 0, ""); started {
+	if started := tr.Start(nil, alice, nil, nil, "", 0, 0, nil); started {
 		t.Fatal("expected Start to refuse a second concurrent run")
 	}
 }
@@ -39,7 +39,7 @@ func TestStartOnEmptyArchiveFinishesCleanly(t *testing.T) {
 	archiveRoot := t.TempDir()
 
 	tr := &Tracker{}
-	if started := tr.Start(db, client, ocrClient, "embed-model", 3, 150, archiveRoot); !started {
+	if started := tr.Start(db, alice, client, ocrClient, "embed-model", 3, 150, localFS(t, archiveRoot)); !started {
 		t.Fatal("expected Start to begin a run")
 	}
 

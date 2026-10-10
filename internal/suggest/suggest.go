@@ -8,10 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
-	"regexp"
 	"sort"
 	"strings"
-	"time"
 
 	"docifier/internal/extract"
 	"docifier/internal/ollama"
@@ -40,13 +38,41 @@ type NeighborInfo struct {
 	Score float64 `json:"score"`
 }
 
+// DateOption is one date the user can pick for the filename, with the
+// complete filename that choice gives — assembled in the folder's naming
+// style, so picking an option in the UI is just taking its Filename. An
+// option with an empty Date is "no date in the filename".
+type DateOption struct {
+	Date        string  `json:"date"`
+	Label       string  `json:"label,omitempty"`
+	Probability float64 `json:"probability"`
+	Filename    string  `json:"filename"`
+}
+
+// Prompt is one prompt sent to a language model, kept with the suggestion
+// so the review UI can show exactly what the model was asked.
+type Prompt struct {
+	Name  string `json:"name"`  // what the prompt is for, e.g. "Dates and summary"
+	Model string `json:"model"` // the model it was sent to
+	Text  string `json:"text"`  // the full prompt, as sent
+}
+
+// Analysis is what Analyze found out about a document.
+type Analysis struct {
+	Dates   []extract.DateCandidate
+	Summary string
+	Prompt  Prompt // set even when the model call fails
+}
+
 type Suggestion struct {
 	Candidates        []DirCandidate `json:"candidates"`
 	Neighbors         []NeighborInfo `json:"neighbors,omitempty"`
+	DateOptions       []DateOption   `json:"date_options,omitempty"`
 	SuggestedDir      string         `json:"suggested_dir"`
 	SuggestedFilename string         `json:"suggested_filename"`
 	Rationale         string         `json:"rationale"`
 	Confidence        float64        `json:"confidence"`
+	Prompt            Prompt         `json:"-"`
 }
 
 type scored struct {
@@ -202,14 +228,51 @@ func CandidateDirs(neighbors []store.CatalogEntry, docEmbedding []float32, corre
 	return out
 }
 
-// analyzePromptTemplate asks the model for the two facts that are unreliable
-// to derive from raw OCR text with regexes: the date the document itself
-// was issued (an invoice can mention a due date, a birth date and a
-// customer number before its own date) and a short summary.
-const analyzePromptTemplate = `You are reading the OCR text of a scanned personal document (it may be German). Extract two things.
+// maxDateCandidates caps how many dates are offered to the user.
+const maxDateCandidates = 5
 
-- "date": the date this document itself was issued or written, as YYYY-MM-DD. Not a due date, deadline, validity period, birth date or the date of an event it merely mentions. Use "" if you can't tell.
-- "summary": one or two plain sentences saying what kind of document this is, who sent it and what it is about. Write in the document's language.
+// The model is shown the first and the last few dates of the document: the
+// letter date is usually among the first, a statement or signature date
+// among the last, and everything in between is mostly noise (due dates,
+// periods, references).
+const (
+	shownFirstDates = 5
+	shownLastDates  = 3
+)
+
+// shownDates picks the dates the model gets to rate: the first
+// shownFirstDates and the last shownLastDates of those found, in order of
+// appearance, without repeating one when the two groups would overlap.
+func shownDates(found []extract.FoundDate) []extract.FoundDate {
+	if len(found) <= shownFirstDates+shownLastDates {
+		return found
+	}
+	out := append([]extract.FoundDate{}, found[:shownFirstDates]...)
+	return append(out, found[len(found)-shownLastDates:]...)
+}
+
+// analyzePromptTemplate asks the model for the two facts that are unreliable
+// to derive from raw OCR text with regexes: which of the dates in the
+// document is the one to file it under (an invoice mentions a due date, a
+// birth date and a customer number before — or instead of — its own date,
+// so there's often no single obvious answer) and a short summary. The dates
+// were already extracted from the whole text by extract.FindDates, in many
+// languages and notations, and are handed over with the text around them;
+// the model's job is rating them, not finding them. The user makes the final
+// pick.
+const analyzePromptTemplate = `You are reading the OCR text of a scanned personal document (it may be in German, French, Italian, English or another language). Do two things.
+
+1. "dates": rate which date this document should be filed under.
+We have already extracted dates from the document with a date parser. %s Each date is shown as YYYY-MM-DD, followed by the text around it:
+%s
+Choose from these extracted dates only. Do not look for other dates in the OCR text below and do not make any up; if the list is empty, return an empty list. Rate every extracted date: give it a short "label" saying what it is (in the document's language, e.g. "Briefdatum", "Fälligkeit", "date of the letter") and a "probability" from 0 to 1 that it is the right one, and list them most likely first. The probabilities should add up to about 1.
+- Decide by the text around each date: it tells you what kind of date it is. That text can be in any language, not only English (for example "fällig bis", "datée du", "scadenza", "vencimiento", "Bern, den"). Read it in the language it is written in.
+- The number of occurrences says nothing about which date is right. A due date or the start of a period can appear many times, the letter date only once. Judge by the surrounding text.
+- The right date is normally the date the document itself was issued or written (the letter date, often near the top next to a place name), or for a statement the date it is dated.
+- A due date, deadline, validity period, birth date or the date of an event the document merely mentions is much less likely.
+- Date ranges (a billing period such as "01.03.2025 - 31.03.2025", a validity or booking period) should probably be ignored. That does not mean the dates in a range can't be the right one: if such a date also appears elsewhere in the document on its own, outside the range, it can be.
+
+2. "summary": one or two plain sentences saying what kind of document this is, who sent it and what it is about. Write in the document's language.
 
 OCR text (may be cut off):
 """
@@ -217,37 +280,104 @@ OCR text (may be cut off):
 """
 
 Respond with ONLY a JSON object (no markdown fences, no commentary):
-{"date": "YYYY-MM-DD or empty", "summary": "1-2 sentences"}`
+{"dates": [{"date": "YYYY-MM-DD", "label": "what this date is", "probability": 0.0}], "summary": "1-2 sentences"}`
+
+// foundDatesSection renders the dates shown to the model, one per line with
+// the text around the first occurrence and how often the date occurs, plus
+// a sentence saying which dates of the document these are.
+func foundDatesSection(shown []extract.FoundDate, total int) (intro, list string) {
+	switch {
+	case total == 0:
+		return "No dates were found in the document.", "(none)\n"
+	case total == len(shown):
+		intro = fmt.Sprintf("These are all %d dates found in the whole document, in order of appearance.", total)
+	default:
+		intro = fmt.Sprintf("The document has %d dates in total; these are the first %d and the last %d of them, in order of appearance.", total, shownFirstDates, shownLastDates)
+	}
+	var sb strings.Builder
+	for _, f := range shown {
+		times := "once"
+		if f.Count > 1 {
+			times = fmt.Sprintf("%d times", f.Count)
+		}
+		fmt.Fprintf(&sb, "- %s (occurs %s): \"%s\"\n", f.Date, times, f.Context)
+	}
+	return intro, sb.String()
+}
 
 type analyzeResponse struct {
-	Date    string `json:"date"`
+	Dates []struct {
+		Date        string  `json:"date"`
+		Label       string  `json:"label"`
+		Probability float64 `json:"probability"`
+	} `json:"dates"`
 	Summary string `json:"summary"`
 }
 
-var isoDateOnly = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+// Analyze rates the dates of a document and summarizes it.
+//
+// The dates come from the whole text (extract.FindDates); the first
+// shownFirstDates and the last shownLastDates of them are shown to the model
+// with their context, together with the first maxChars characters of the
+// text, and the model rates them with a probability each. Only those dates
+// are accepted back: one the model names that wasn't in the list is dropped,
+// and a listed date it left out is kept with probability 0 (unknown) after
+// the rated ones, so a model that skips or fails never loses a date that is
+// plainly in the text. A date named twice keeps its higher probability and
+// probabilities are clamped to 0-1. At most maxDateCandidates are returned.
+//
+// If the model call fails, the error is returned together with the shown
+// dates unrated, so the caller can carry on with those.
+func Analyze(ctx context.Context, client *ollama.Client, model, text string, maxChars int, onProgress func(tokens int, textSoFar string)) (Analysis, error) {
+	found := extract.FindDates(text)
+	shown := shownDates(found)
+	unrated := make([]extract.DateCandidate, len(shown))
+	shownSet := make(map[string]bool, len(shown))
+	for i, f := range shown {
+		unrated[i] = extract.DateCandidate{Date: f.Date}
+		shownSet[f.Date] = true
+	}
+	capDates := func(d []extract.DateCandidate) []extract.DateCandidate {
+		return d[:min(len(d), maxDateCandidates)]
+	}
 
-// Analyze asks the model for the document's own date and a 1-2 sentence
-// summary, from the first maxChars characters of its text. Either field
-// may come back empty (the model wasn't sure); a date that isn't a real
-// calendar date is dropped rather than trusted.
-func Analyze(ctx context.Context, client *ollama.Client, model, text string, maxChars int, onProgress func(tokens int, textSoFar string)) (date, summary string, err error) {
-	prompt := fmt.Sprintf(analyzePromptTemplate, truncateRunes(text, maxChars))
+	intro, list := foundDatesSection(shown, len(found))
+	prompt := fmt.Sprintf(analyzePromptTemplate, intro, list, truncateRunes(text, maxChars))
+	result := Analysis{Dates: capDates(unrated), Prompt: Prompt{Name: "Dates and summary", Model: model, Text: prompt}}
 	resp, err := client.Generate(ctx, model, prompt, nil, true, onProgress)
 	if err != nil {
-		return "", "", fmt.Errorf("analysis model: %w", err)
+		return result, fmt.Errorf("analysis model: %w", err)
 	}
 	var ar analyzeResponse
 	if err := json.Unmarshal([]byte(cleanJSON(resp)), &ar); err != nil {
-		return "", "", fmt.Errorf("parse analysis as JSON: %w (raw: %s)", err, resp)
+		return result, fmt.Errorf("parse analysis as JSON: %w (raw: %s)", err, resp)
 	}
 
-	date = strings.TrimSpace(ar.Date)
-	if !isoDateOnly.MatchString(date) {
-		date = ""
-	} else if _, perr := time.Parse("2006-01-02", date); perr != nil {
-		date = ""
+	var dates []extract.DateCandidate
+	index := map[string]int{}
+	for _, d := range ar.Dates {
+		date := strings.TrimSpace(d.Date)
+		if !shownSet[date] {
+			continue
+		}
+		prob := min(max(d.Probability, 0), 1)
+		if i, seen := index[date]; seen {
+			if prob > dates[i].Probability {
+				dates[i].Probability = prob
+			}
+			continue
+		}
+		index[date] = len(dates)
+		dates = append(dates, extract.DateCandidate{Date: date, Label: strings.TrimSpace(d.Label), Probability: prob})
 	}
-	return date, strings.TrimSpace(ar.Summary), nil
+	sort.SliceStable(dates, func(i, j int) bool { return dates[i].Probability > dates[j].Probability })
+	for _, u := range unrated {
+		if _, seen := index[u.Date]; !seen {
+			dates = append(dates, u)
+		}
+	}
+	result.Dates, result.Summary = capDates(dates), strings.TrimSpace(ar.Summary)
+	return result, nil
 }
 
 func truncateRunes(s string, max int) string {
@@ -281,33 +411,36 @@ Respond with ONLY a JSON object (no markdown fences, no commentary):
   "confidence": 0.0 to 1.0
 }`
 
-const filenamePromptTemplate = `You are a filing assistant for a personal document archive. A new document just arrived and will most likely be filed in the folder below. Propose its filename.
+// filenamePromptTemplate asks only for the descriptive part of the
+// filename. The date and extension are added in code, in the layout the
+// folder's existing filenames use (see namingStyle), because the model
+// can't be relied on to follow a date convention from instructions alone.
+const filenamePromptTemplate = `You are a filing assistant for a personal document archive. A new document just arrived and will most likely be filed in the folder below. Propose the descriptive part of its filename. The date and the file extension are added automatically afterwards, so leave them out.
 
 New document:
 - type: %s
-- date it was issued: %s
 - summary: %s
 
 Most probable folder: %s
 
-Similar documents already in the archive (path relative to the archive root, most similar first, with similarity from 0 to 1):
+Descriptive parts of the filenames already in that folder (most similar first):
+%s
+All similar documents in the archive (path relative to the archive root, most similar first, with similarity from 0 to 1):
 %s
 Rules:
-- Follow the naming convention of the similar documents, in particular the folders' own pattern (e.g. a leading YYYYMMDD date followed by a short descriptive name).
-- Use the document's issue date above as the date; never any other date.
-- Keep the descriptive part short and generic. Do NOT add reference, customer, account or invoice numbers, and no extra dates.
-- If a similar document is nearly identical (similarity above 0.98), reuse its descriptive name.
-- Keep the .pdf extension.
+- Match the style of the descriptive parts above: language, capitalization, word separator and length. Where the new document is of the same kind as one of them, reuse its wording (for example another statement of the same account gets the same name).
+- Keep it short and generic. No dates, no reference, customer, account or invoice numbers, and no person names unless the examples contain them.
+- If a similar document is nearly identical (similarity above 0.98), reuse its descriptive part exactly.
 
 Respond with ONLY a JSON object (no markdown fences, no commentary):
 {
-  "suggested_filename": "filename including extension",
-  "rationale": "one sentence explaining the filename choice"
+  "name": "descriptive part only, without date and extension",
+  "rationale": "one sentence explaining the name choice"
 }`
 
 type filenameResponse struct {
-	SuggestedFilename string `json:"suggested_filename"`
-	Rationale         string `json:"rationale"`
+	Name      string `json:"name"`
+	Rationale string `json:"rationale"`
 }
 
 // Suggest proposes a destination for a new document. When retrieval found
@@ -338,6 +471,7 @@ func Suggest(ctx context.Context, client *ollama.Client, model string, doc *extr
 		if s.SuggestedDir != "" {
 			s.Candidates = []DirCandidate{{Dir: s.SuggestedDir}}
 		}
+		s.Prompt = Prompt{Name: "Folder and filename (archive is empty)", Model: model, Text: prompt}
 		return &s, nil
 	}
 
@@ -347,7 +481,13 @@ func Suggest(ctx context.Context, client *ollama.Client, model string, doc *extr
 		fmt.Fprintf(&similar, "- %s (similarity %.2f)\n", n.Path, n.Score)
 	}
 
-	prompt := fmt.Sprintf(filenamePromptTemplate, doc.DocType, orUnknown(doc.DocDate), doc.Summary, orRoot(top.Dir), similar.String())
+	style := detectNamingStyle(styleExamples(top), neighborBasenames(neighborInfos))
+	var bits strings.Builder
+	for _, name := range style.NameBits {
+		fmt.Fprintf(&bits, "- %s\n", name)
+	}
+
+	prompt := fmt.Sprintf(filenamePromptTemplate, doc.DocType, doc.Summary, orRoot(top.Dir), bits.String(), similar.String())
 	resp, err := client.Generate(ctx, model, prompt, nil, true, onProgress)
 	if err != nil {
 		return nil, fmt.Errorf("suggestion model: %w", err)
@@ -358,21 +498,43 @@ func Suggest(ctx context.Context, client *ollama.Client, model string, doc *extr
 		return nil, fmt.Errorf("parse suggestion as JSON: %w (raw: %s)", err, resp)
 	}
 
+	// Filename for the most likely date; with no date in the folder's style
+	// there are no options and this is just the name.
+	dateOptions := style.dateOptions(fr.Name, doc.Dates)
+	filename := style.buildFilename(fr.Name, "")
+	if len(dateOptions) > 0 {
+		filename = dateOptions[0].Filename
+	}
+
 	return &Suggestion{
 		Candidates:        candidates,
 		Neighbors:         neighborInfos,
+		DateOptions:       dateOptions,
 		SuggestedDir:      top.Dir,
-		SuggestedFilename: fr.SuggestedFilename,
+		SuggestedFilename: filename,
+		Prompt:            Prompt{Name: "Filename", Model: model, Text: prompt},
 		Rationale:         fr.Rationale,
 		Confidence:        top.Score,
 	}, nil
 }
 
-func orUnknown(s string) string {
-	if s == "" {
-		return "unknown"
+// styleReferenceCount is how many example filenames set the naming style.
+const styleReferenceCount = 3
+
+// styleExamples are the filenames in the top folder (what the user already
+// filed there, including past corrections), which set the naming convention.
+func styleExamples(top DirCandidate) []string {
+	return top.ExampleFilenames[:min(styleReferenceCount, len(top.ExampleFilenames))]
+}
+
+// neighborBasenames are the filenames of all similar documents, most similar
+// first, for when the top folder's own files don't show a date convention.
+func neighborBasenames(neighbors []NeighborInfo) []string {
+	out := make([]string, len(neighbors))
+	for i, n := range neighbors {
+		out[i] = path.Base(n.Path)
 	}
-	return s
+	return out
 }
 
 func orRoot(dir string) string {

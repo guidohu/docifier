@@ -4,6 +4,13 @@ import { browse } from '../api.js'
 
 const props = defineProps({
   modelValue: { type: String, default: '' },
+  // "local": a folder on the server (absolute path); "owncloud": a folder in
+  // ownCloud (path relative to the WebDAV URL), reached with `owncloud`, the
+  // connection typed into the form (it may not be saved yet).
+  kind: { type: String, default: 'local' },
+  owncloud: { type: Object, default: () => ({}) },
+  disabled: { type: Boolean, default: false },
+  disabledReason: { type: String, default: '' },
 })
 const emit = defineEmits(['update:modelValue'])
 
@@ -16,7 +23,7 @@ async function go(path) {
   loading.value = true
   error.value = ''
   try {
-    current.value = await browse(path)
+    current.value = await browse({ kind: props.kind, path, owncloud: props.owncloud })
   } catch (e) {
     error.value = e.message || 'Failed to browse.'
   } finally {
@@ -26,7 +33,7 @@ async function go(path) {
 
 function openPicker() {
   open.value = true
-  go(props.modelValue || undefined)
+  go(props.modelValue || '')
 }
 
 function choose() {
@@ -36,7 +43,7 @@ function choose() {
 </script>
 
 <template>
-  <button type="button" class="btn btn-sm" @click="openPicker">Browse…</button>
+  <button type="button" class="btn btn-sm" :disabled="disabled" :title="disabled ? disabledReason : ''" @click="openPicker">Browse…</button>
 
   <Teleport to="body">
     <div v-if="open" class="overlay" @click.self="open = false">
@@ -48,14 +55,14 @@ function choose() {
 
         <p v-if="error" class="error-text">{{ error }}</p>
 
-        <div v-if="current" class="path-bar mono">{{ current.path }}</div>
+        <div v-if="current" class="path-bar mono">{{ kind === 'owncloud' ? 'ownCloud: /' + current.path : current.path }}</div>
 
         <div class="entries">
           <button
-            v-if="current?.parent"
+            v-if="current && (current.parent || (kind === 'owncloud' && current.path))"
             type="button"
             class="entry parent"
-            @click="go(current.parent)"
+            @click="go(current.parent ?? '')"
           >.. (up)</button>
           <button
             v-for="e in current?.entries ?? []"

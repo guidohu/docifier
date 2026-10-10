@@ -1,7 +1,28 @@
 .git
-docifier
+.github
+.claude
+.idea
+.DS_Store
+
+# Secrets and local state must never enter the build context.
+.env
+.env.*
+!.env.example
+docifier.json
+data
 *.db
 *.db-wal
 *.db-shm
-README.md
+*.db.key
+
+# Build outputs / tooling; rebuilt inside the image.
+docifier
+dist
 web/node_modules
+web/dist
+README.md
+Dockerfile
+docker-compose.yml
+
+# The OCR sidecar has its own build context (./ocrservice).
+ocrservice

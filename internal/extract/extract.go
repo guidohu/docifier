@@ -6,14 +6,13 @@
 // OOM-killed for every single document. Document type is borrowed from the
 // most similar already-filed document (see suggest.GuessDocType); date and
 // summary come from one short text-only model call (see suggest.Analyze),
-// with cheap heuristics from the text itself (GuessDocDate, Preview) as the
+// with cheap heuristics from the text itself (FindDates, Preview) as the
 // fallback when that call fails.
 package extract
 
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"docifier/internal/ocr"
@@ -23,12 +22,24 @@ import (
 // Document bundles a document's extracted text with its metadata, none of
 // it from a page-image model: DocType is a best-effort guess (see
 // suggest.GuessDocType), DocDate and Summary come from suggest.Analyze or,
-// failing that, GuessDocDate and Preview.
+// failing that, FindDates and Preview.
 type Document struct {
-	DocType  string
-	DocDate  string
+	DocType string
+	// DocDate is the most likely date (Dates[0]), "" if there is none.
+	DocDate string
+	// Dates are the dates the document could be filed under, most likely
+	// first; the user picks one in the review UI.
+	Dates    []DateCandidate
 	Summary  string
 	FullText string
+}
+
+// DateCandidate is one date found in a document that could serve as its
+// filing date, with how likely the model thinks that is.
+type DateCandidate struct {
+	Date        string  `json:"date"` // YYYY-MM-DD
+	Label       string  `json:"label,omitempty"`
+	Probability float64 `json:"probability"` // 0-1; 0 when unknown (e.g. found by regex)
 }
 
 // minEmbeddedTextLen is the length above which a page's PDF-embedded text
@@ -72,26 +83,6 @@ func ExtractText(ctx context.Context, ocrClient *ocr.Client, path string, maxPag
 	}
 
 	return strings.TrimSpace(fullText.String()), images, nil
-}
-
-var (
-	isoDateRe    = regexp.MustCompile(`\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b`)
-	dottedDateRe = regexp.MustCompile(`\b(0[1-9]|[12]\d|3[01])\.(0[1-9]|1[0-2])\.(20\d{2})\b`)
-)
-
-// GuessDocDate does a best-effort, LLM-free scan of OCR'd text for the
-// document's own date: the first ISO-style (YYYY-MM-DD) date if there is
-// one, else the first German-style (DD.MM.YYYY) date, else "". It's a
-// heuristic, not a classifier — good enough for display and for grouping
-// by rough recency, not guaranteed correct.
-func GuessDocDate(text string) string {
-	if m := isoDateRe.FindStringSubmatch(text); m != nil {
-		return m[1] + "-" + m[2] + "-" + m[3]
-	}
-	if m := dottedDateRe.FindStringSubmatch(text); m != nil {
-		return m[3] + "-" + m[2] + "-" + m[1]
-	}
-	return ""
 }
 
 // Preview returns a short, cheap stand-in for a document summary: just the

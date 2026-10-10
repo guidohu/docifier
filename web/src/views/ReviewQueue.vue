@@ -1,12 +1,21 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import PendingCard from '../components/PendingCard.vue'
-import { fetchPending, pendingFileUrl, rejectPending, retryPending } from '../api.js'
+import NoFolders from '../components/NoFolders.vue'
+import { settingsState } from '../settingsStore.js'
+import { fetchAccepted, fetchPending, pendingFileUrl, reprocessAllPending, rejectPending, retryPending, undoAccepted } from '../api.js'
 
 const processing = ref([])
 const pending = ref([])
 const errored = ref([])
 const rejected = ref([])
+
+// Documents docifier has moved into the archive, newest first, which can be
+// moved back. Only a page is loaded; "Show more" asks for more.
+const accepted = ref({ items: [], total: 0 })
+const acceptedLimit = ref(10)
+const undoing = reactive({})
+const undoError = ref('')
 const loading = ref(true)
 const loadError = ref('')
 let timer = null
@@ -16,10 +25,15 @@ let timer = null
 // selected, fall back to the first card so the pane is never blank while
 // there is something to review.
 const selectedId = ref(null)
+// Lets the user dismiss the viewer to give the cards the full width; the
+// header's "Show PDF" button brings it back. Not reset on selection, since
+// clicking into a card's fields counts as selecting it.
+const previewOpen = ref(true)
 const activeId = computed(() => {
   if (pending.value.some((p) => p.id === selectedId.value)) return selectedId.value
   return pending.value[0]?.id ?? null
 })
+const showPreview = computed(() => previewOpen.value && activeId.value !== null)
 const activeItem = computed(() => pending.value.find((p) => p.id === activeId.value))
 
 // Tracks items currently being retried, keyed by id -> the createdAt they
@@ -30,6 +44,7 @@ const retrying = reactive({})
 
 const stageLabels = {
   extract: 'Reading document',
+  analyze: 'Analyzing document',
   embed: 'Indexing',
   catalog: 'Loading archive',
   analyze: 'Reading date and summary',
@@ -54,11 +69,40 @@ async function load() {
 
     errored.value = nextErrored
     loadError.value = ''
+    await loadAccepted()
   } catch (e) {
     loadError.value = e.message || 'Failed to load the review queue.'
   } finally {
     loading.value = false
     reschedule()
+  }
+}
+
+// A failure here shouldn't hide the queue itself, so it is only noted.
+async function loadAccepted() {
+  try {
+    accepted.value = await fetchAccepted(acceptedLimit.value)
+  } catch (e) {
+    // The next poll tries again.
+  }
+}
+
+async function showMoreAccepted() {
+  acceptedLimit.value += 20
+  await loadAccepted()
+}
+
+async function undo(item) {
+  undoing[item.id] = true
+  undoError.value = ''
+  try {
+    await undoAccepted(item.id)
+    // It is back in the upload folder and in the queue: refresh both lists now.
+    await load()
+  } catch (e) {
+    undoError.value = `${item.originalName}: ${e.message || 'Could not undo.'}`
+  } finally {
+    delete undoing[item.id]
   }
 }
 
@@ -77,6 +121,28 @@ async function onResolved(id) {
   // An accepted item is gone for good, but a rejected one now belongs in
   // the Rejected list, which only the server knows about.
   await load()
+}
+
+const reprocessingAll = ref(false)
+const canReprocessAll = computed(() => pending.value.length + errored.value.length > 0)
+
+// Re-runs every ready and failed item, one after another (rejected ones are
+// left alone). Edits made in the cards' fields are discarded, so ask first.
+async function reprocessAll() {
+  const count = pending.value.length + errored.value.length
+  if (!window.confirm(`Reprocess ${count} document${count === 1 ? '' : 's'}? Suggestions will be regenerated and any edits you made are lost.`)) return
+  reprocessingAll.value = true
+  try {
+    const res = await reprocessAllPending()
+    loadError.value = res?.skipped
+      ? `${res.skipped} document${res.skipped === 1 ? ' was' : 's were'} skipped because the file no longer exists.`
+      : ''
+    await load()
+  } catch (e) {
+    loadError.value = e.message || 'Failed to reprocess.'
+  } finally {
+    reprocessingAll.value = false
+  }
 }
 
 function fileName(path) {
@@ -106,7 +172,15 @@ async function retry(item) {
   }
 }
 
+// Scans are only processed once there is at least one upload folder and one
+// archive folder; until then there is nothing to show but how to set that up.
+const noFolders = computed(() => settingsState.uploads.length === 0 || settingsState.archives.length === 0)
+
 onMounted(() => {
+  if (noFolders.value) {
+    loading.value = false
+    return
+  }
   // New scans can land at any time, so poll instead of requiring a manual
   // refresh; load() reschedules itself each time at a rate that depends on
   // whether anything is currently processing (see reschedule()).
@@ -116,11 +190,37 @@ onUnmounted(() => clearTimeout(timer))
 </script>
 
 <template>
-  <div class="review" :class="{ 'has-pdf': activeId !== null }">
+  <div class="review" :class="{ 'has-pdf': showPreview && !noFolders }">
   <div class="review-main">
-    <h1>Review queue</h1>
+    <div class="page-head">
+      <h1>Review queue</h1>
+      <div class="head-actions">
+        <button
+          v-if="canReprocessAll"
+          type="button"
+          class="btn btn-sm"
+          :disabled="reprocessingAll"
+          title="Run every ready and failed document through the pipeline again"
+          @click="reprocessAll"
+        >{{ reprocessingAll ? 'Reprocessing…' : 'Reprocess all' }}</button>
+        <button
+          v-if="!previewOpen && activeId !== null"
+          type="button"
+          class="btn btn-sm"
+          @click="previewOpen = true"
+        >Show PDF</button>
+      </div>
+    </div>
     <p class="subtitle">
       Each scan waits here until you approve its destination. Nothing moves until you click Accept.
+    </p>
+
+    <NoFolders v-if="noFolders" :detail="settingsState.warning" />
+
+    <template v-else>
+    <p v-if="settingsState.problem" class="load-error">
+      A folder can't be used right now: {{ settingsState.problem }}
+      <RouterLink to="/settings">Check Settings</RouterLink>
     </p>
 
     <p v-if="loadError" class="load-error">{{ loadError }}</p>
@@ -196,6 +296,38 @@ onUnmounted(() => clearTimeout(timer))
         </div>
       </template>
 
+      <template v-if="accepted.items.length">
+        <h2>Accepted</h2>
+        <p class="rejected-hint">
+          Documents docifier has moved into your archive. <strong>Undo</strong> moves one back to your
+          upload folder under the name it arrived with, and puts it back in the queue.
+        </p>
+        <p v-if="undoError" class="load-error">{{ undoError }}</p>
+        <div class="card accepted-item" v-for="item in accepted.items" :key="item.id">
+          <div class="accepted-row">
+            <div class="accepted-info">
+              <div class="accepted-names">
+                <span class="mono accepted-from" :title="'Name it had in the upload folder'">{{ item.originalName }}</span>
+                <span class="accepted-arrow" aria-hidden="true">→</span>
+                <span class="mono accepted-to" :title="'Where it is now'">{{ item.destination }}</span>
+              </div>
+              <span class="meta">
+                <template v-if="item.docType">{{ item.docType }} · </template>{{ item.acceptedAt }}
+              </span>
+            </div>
+            <button
+              class="btn btn-sm"
+              :disabled="!!undoing[item.id]"
+              :title="`Move it back to the upload folder as ${item.originalName}`"
+              @click="undo(item)"
+            >{{ undoing[item.id] ? 'Undoing…' : 'Undo' }}</button>
+          </div>
+        </div>
+        <button v-if="accepted.total > accepted.items.length" type="button" class="btn btn-sm" @click="showMoreAccepted">
+          Show more ({{ accepted.total - accepted.items.length }} older)
+        </button>
+      </template>
+
       <template v-if="rejected.length">
         <h2>Rejected</h2>
         <p class="rejected-hint">Kept in your upload folder and left alone until you reprocess them.</p>
@@ -216,12 +348,16 @@ onUnmounted(() => clearTimeout(timer))
         </div>
       </template>
     </template>
+    </template>
   </div>
 
-  <aside v-if="activeId !== null" class="review-pdf card">
+  <aside v-if="showPreview && !noFolders" class="review-pdf card">
     <div class="pdf-header">
       <strong class="mono">{{ activeItem ? fileName(activeItem.sourcePath) : '' }}</strong>
-      <a class="btn btn-sm" :href="pendingFileUrl(activeId)" target="_blank" rel="noopener">Open in new tab</a>
+      <div class="pdf-actions">
+        <a class="btn btn-sm" :href="pendingFileUrl(activeId)" target="_blank" rel="noopener">Open in new tab</a>
+        <button type="button" class="btn btn-sm" aria-label="Close preview" @click="previewOpen = false">Close</button>
+      </div>
     </div>
     <iframe :key="activeId" class="pdf-frame" :src="pendingFileUrl(activeId)" title="Document preview" />
   </aside>
@@ -256,6 +392,24 @@ onUnmounted(() => clearTimeout(timer))
   justify-content: space-between;
   gap: 0.75rem;
   margin-bottom: 0.7rem;
+}
+
+.page-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.head-actions {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.pdf-actions {
+  display: flex;
+  gap: 0.4rem;
+  flex: none;
 }
 
 .pdf-header strong {
@@ -487,6 +641,49 @@ h2 {
 .actions {
   display: flex;
   gap: 0.5rem;
+}
+
+.accepted-item {
+  padding: 0.7rem 1rem;
+  margin-bottom: 0.6rem;
+}
+
+.accepted-row {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+}
+
+.accepted-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.accepted-names {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.15rem 0.5rem;
+  font-size: 0.82rem;
+}
+
+.accepted-from {
+  color: var(--text-muted);
+}
+
+.accepted-arrow {
+  color: var(--text-faint);
+}
+
+.accepted-to {
+  overflow-wrap: anywhere;
+}
+
+.accepted-info .meta {
+  display: block;
+  margin-top: 0.15rem;
+  font-size: 0.78rem;
+  color: var(--text-faint);
 }
 
 .rejected-hint {

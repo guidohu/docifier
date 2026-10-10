@@ -2,6 +2,10 @@
 *.db
 *.db-wal
 *.db-shm
+# The key that encrypts stored ownCloud app passwords, next to the database.
+*.db.key
+# The real configuration file (users and their password hashes); copy docifier.example.json.
+/docifier.json
 /dist/
 .env
 
@@ -9,3 +13,15 @@
 # committed on purpose so `go build` works without Node installed.
 web/node_modules/
 web/dist/
+
+# OCR sidecar (Python), when run outside Docker
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local tooling and OS/editor leftovers
+.claude/settings.local.json
+.DS_Store
+.idea/
+*.orig

@@ -1,7 +1,8 @@
 <script setup>
-import { ref } from 'vue'
+import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import ConfidenceBadge from './ConfidenceBadge.vue'
-import { thumbnailUrl, pendingFileUrl, acceptPending, rejectPending, retryPending } from '../api.js'
+import { settingsState } from '../settingsStore.js'
+import { thumbnailUrl, pendingFileUrl, acceptPending, rejectPending, retryPending, browseArchive } from '../api.js'
 
 const props = defineProps({
   item: { type: Object, required: true },
@@ -18,12 +19,111 @@ const busy = ref(false)
 const error = ref('')
 const imgFailed = ref(false)
 
+// What the destination folder already holds, so the suggestion can be checked
+// against it: same naming style? already there? Listed for the selected card
+// only (one request per card on a long queue would be wasteful, and in ownCloud
+// each is a round trip), and kept in step with the Folder field.
+const folder = reactive({ loading: false, exists: true, files: [], dirs: [], error: '' })
+const maxFilesShown = 40
+let folderRequest = 0
+let folderTimer = null
+
+function folderPath() {
+  const d = dir.value.trim().replace(/^\/+|\/+$/g, '')
+  return d === '.' ? '' : d
+}
+
+async function loadFolder() {
+  const mine = ++folderRequest
+  folder.loading = true
+  try {
+    const res = await browseArchive(folderPath(), { stats: false })
+    if (mine !== folderRequest) return // the field changed meanwhile
+    const entries = res.entries ?? []
+    folder.files = entries.filter((e) => !e.isDir)
+    folder.dirs = entries.filter((e) => e.isDir)
+    folder.exists = true
+    folder.error = ''
+  } catch (e) {
+    if (mine !== folderRequest) return
+    folder.files = []
+    folder.dirs = []
+    // The server answers "not a directory" for a folder that isn't there yet:
+    // that is normal for a suggestion that creates a new one.
+    const missing = /not a directory/i.test(e.message || '')
+    folder.exists = !missing
+    folder.error = missing ? '' : e.message || 'Could not list the folder.'
+  } finally {
+    if (mine === folderRequest) folder.loading = false
+  }
+}
+
+watch(
+  [dir, () => props.selected],
+  () => {
+    clearTimeout(folderTimer)
+    if (!props.selected) return
+    folderTimer = setTimeout(loadFolder, 300)
+  },
+  { immediate: true },
+)
+onUnmounted(() => clearTimeout(folderTimer))
+
+// Date-prefixed names read best newest first; anything else alphabetically.
+const sortedFiles = computed(() => {
+  const names = [...folder.files].sort((a, b) => a.name.localeCompare(b.name))
+  const dated = names.filter((f) => /^\d/.test(f.name)).length
+  return dated * 2 >= names.length ? names.reverse() : names
+})
+const shownFiles = computed(() => sortedFiles.value.slice(0, maxFilesShown))
+const hiddenFiles = computed(() => Math.max(0, sortedFiles.value.length - maxFilesShown))
+const clashes = (name) => name === filename.value.trim()
+
 const candidates = props.item.candidates ?? []
+const dateOptions = props.item.dateOptions ?? []
+
+// Which date option is in effect is derived from the filename itself, so the
+// highlight follows the field: picking a chip sets the filename, and editing
+// the filename by hand away from every option clears the highlight.
+const activeDateOption = computed(() => dateOptions.find((o) => o.filename === filename.value.trim()))
+
+function pickDate(option) {
+  filename.value = option.filename
+}
+
+function percent(p) {
+  return Math.round(p * 100) + '%'
+}
 const neighbors = props.item.neighbors ?? []
 // Filenames the top candidate folder already holds — the naming convention
 // the suggested filename is meant to follow.
 const exampleFilenames = (candidates[0]?.exampleFilenames ?? []).slice(0, 3)
-const hasDetails = neighbors.length > 0 || candidates.length > 0
+// Every prompt sent to a language model for this suggestion; the list shows
+// what they were for, the full text opens in a modal.
+const prompts = props.item.prompts ?? []
+const hasDetails = neighbors.length > 0 || candidates.length > 0 || prompts.length > 0
+const openPrompt = ref(null)
+
+function onPromptKeydown(e) {
+  if (e.key === 'Escape') openPrompt.value = null
+}
+
+watch(openPrompt, (p) => {
+  if (p) window.addEventListener('keydown', onPromptKeydown)
+  else window.removeEventListener('keydown', onPromptKeydown)
+})
+onUnmounted(() => window.removeEventListener('keydown', onPromptKeydown))
+
+const copied = ref(false)
+async function copyPrompt() {
+  try {
+    await navigator.clipboard.writeText(openPrompt.value.text)
+    copied.value = true
+    setTimeout(() => (copied.value = false), 1500)
+  } catch {
+    // Clipboard access can be denied (e.g. plain http); the text is selectable.
+  }
+}
 
 function pct(score) {
   return `${Math.round((score ?? 0) * 100)}%`
@@ -113,6 +213,25 @@ async function reject() {
       <p v-if="item.summary" class="summary">{{ item.summary }}</p>
       <p v-if="item.rationale" class="rationale">{{ item.rationale }}</p>
 
+      <div v-if="dateOptions.length > 1" class="candidates">
+        <span class="candidates-label">Which date goes into the filename?</span>
+        <div class="candidate-chips">
+          <button
+            v-for="o in dateOptions"
+            :key="o.date || 'none'"
+            type="button"
+            class="candidate-chip"
+            :class="{ selected: activeDateOption === o }"
+            :disabled="busy"
+            @click="pickDate(o)"
+          >
+            <span class="mono">{{ o.date || 'No date' }}</span>
+            <span v-if="o.date && o.label" class="candidate-count">{{ o.label }}</span>
+            <span v-if="o.date && o.probability > 0" class="candidate-count">{{ percent(o.probability) }}</span>
+          </button>
+        </div>
+      </div>
+
       <div v-if="candidates.length > 1" class="candidates">
         <span class="candidates-label">Most likely folders, based on similar documents already filed:</span>
         <div class="candidate-chips">
@@ -164,10 +283,20 @@ async function reject() {
             </li>
           </ul>
         </section>
+
+        <section v-if="prompts.length">
+          <h4>Prompts</h4>
+          <ul>
+            <li v-for="p in prompts" :key="p.name">
+              <button type="button" class="prompt-link" @click="openPrompt = p; copied = false">{{ p.name }}</button>
+              <span v-if="p.model" class="candidate-count">{{ p.model }}</span>
+            </li>
+          </ul>
+        </section>
       </details>
 
       <div class="field">
-        <label :for="`dir-${item.id}`">Folder (relative to archive root)</label>
+        <label :for="`dir-${item.id}`">{{ settingsState.archives.length > 1 ? 'Folder (starts with the name of one of your archive folders)' : 'Folder (relative to archive root)' }}</label>
         <input :id="`dir-${item.id}`" v-model="dir" type="text" :disabled="busy" />
       </div>
       <div class="field">
@@ -179,6 +308,41 @@ async function reject() {
           :class="{ invalid: error && !filename.trim() }"
           :disabled="busy"
         />
+      </div>
+
+      <div class="folder-files">
+        <div class="folder-files-head">
+          <strong>Already in this folder</strong>
+          <span v-if="selected && folder.exists && !folder.loading" class="count">{{ folder.files.length }} file{{ folder.files.length === 1 ? '' : 's' }}</span>
+          <span v-if="folder.loading" class="count">loading…</span>
+        </div>
+
+        <p v-if="!selected" class="note">Click this card to list the files in the folder.</p>
+        <template v-else>
+          <p v-if="folder.error" class="error-text">{{ folder.error }}</p>
+          <p v-else-if="!folder.exists" class="note">This folder doesn't exist yet — it will be created when you accept.</p>
+          <template v-else>
+            <div v-if="folder.dirs.length" class="subfolders">
+              <span class="note">Subfolders:</span>
+              <button
+                v-for="d in folder.dirs"
+                :key="d.path"
+                type="button"
+                class="subfolder"
+                :disabled="busy"
+                @click="dir = d.path"
+              >{{ d.name }}</button>
+            </div>
+            <ul v-if="shownFiles.length" class="file-list">
+              <li v-for="f in shownFiles" :key="f.path" :class="{ clash: clashes(f.name) }">
+                <span class="mono">{{ f.name }}</span>
+                <span v-if="clashes(f.name)" class="clash-note">same name — accepting will be refused</span>
+              </li>
+            </ul>
+            <p v-else-if="!folder.loading" class="note">No files in this folder yet.</p>
+            <p v-if="hiddenFiles" class="note">… and {{ hiddenFiles }} more</p>
+          </template>
+        </template>
       </div>
 
       <p v-if="error" class="error-text">{{ error }}</p>
@@ -196,6 +360,24 @@ async function reject() {
         <button class="btn btn-danger-ghost" :disabled="busy" @click="reject">Reject</button>
       </div>
     </div>
+
+    <Teleport to="body">
+      <div v-if="openPrompt" class="overlay" @click.self="openPrompt = null">
+        <div class="prompt-modal card" role="dialog" aria-modal="true" :aria-label="openPrompt.name">
+          <div class="prompt-header">
+            <div>
+              <strong>{{ openPrompt.name }}</strong>
+              <span v-if="openPrompt.model" class="candidate-count"> · sent to {{ openPrompt.model }}</span>
+            </div>
+            <div class="prompt-actions">
+              <button type="button" class="btn btn-sm" @click="copyPrompt">{{ copied ? 'Copied' : 'Copy' }}</button>
+              <button type="button" class="btn btn-sm" @click="openPrompt = null">Close</button>
+            </div>
+          </div>
+          <pre class="prompt-text">{{ openPrompt.text }}</pre>
+        </div>
+      </div>
+    </Teleport>
   </article>
 </template>
 
@@ -310,6 +492,10 @@ async function reject() {
   margin-bottom: 0.7rem;
 }
 
+.candidates + .candidates {
+  margin-top: 0.2rem;
+}
+
 .candidates-label {
   display: block;
   font-size: 0.78rem;
@@ -393,6 +579,146 @@ async function reject() {
 
 .details .path {
   min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.folder-files {
+  margin-top: 0.7rem;
+  font-size: 0.8rem;
+}
+
+.folder-files-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin-bottom: 0.3rem;
+}
+
+.folder-files-head strong {
+  font-size: 0.75rem;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-faint);
+}
+
+.folder-files .count,
+.folder-files .note {
+  color: var(--text-faint);
+  margin: 0;
+}
+
+.folder-files .error-text {
+  margin: 0;
+}
+
+.subfolders {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  margin-bottom: 0.4rem;
+}
+
+.subfolder {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  padding: 0.1rem 0.5rem;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.subfolder:hover {
+  border-color: var(--accent);
+}
+
+.file-list {
+  list-style: none;
+  margin: 0;
+  padding: 0.3rem 0.5rem;
+  max-height: 11rem;
+  overflow-y: auto;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.file-list li {
+  padding: 0.1rem 0;
+  overflow-wrap: anywhere;
+}
+
+.file-list li.clash {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.clash-note {
+  margin-left: 0.5rem;
+  font-weight: 400;
+  font-size: 0.74rem;
+}
+
+.prompt-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+  padding: 1.5rem;
+}
+
+.prompt-modal {
+  width: min(900px, 100%);
+  max-height: min(85vh, 100%);
+  display: flex;
+  flex-direction: column;
+  padding: 0.9rem;
+  cursor: auto;
+}
+
+.prompt-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+  margin-bottom: 0.7rem;
+}
+
+.prompt-actions {
+  display: flex;
+  gap: 0.4rem;
+  flex: none;
+}
+
+.prompt-text {
+  flex: 1;
+  margin: 0;
+  overflow: auto;
+  padding: 0.8rem 0.9rem;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
   color: var(--text);
 }

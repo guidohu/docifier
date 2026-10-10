@@ -1,55 +1,115 @@
-// Package watcher watches a directory for new, fully-written PDF files.
+// Package watcher watches a folder for new, fully-written PDF files,
+// whether the folder is on this machine or in a user's ownCloud.
 package watcher
 
 import (
 	"context"
 	"log"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+
+	"docifier/internal/storage"
 )
 
 type Watcher struct {
+	f    storage.FS
 	mu   sync.Mutex
 	seen map[string]bool
 }
 
-// scanInterval is how often the directory is re-listed as a backstop
-// alongside live fsnotify events. A var (not a const) so tests can shrink
-// it. Bind-mounted folders (notably Docker Desktop's host↔container
+// scanInterval is how often a folder on this machine is re-listed as a
+// backstop alongside live fsnotify events. A var (not a const) so tests can
+// shrink it. Bind-mounted folders (notably Docker Desktop's host↔container
 // bridges) don't always deliver inotify events reliably, so relying on
 // fsnotify alone can leave files sitting unprocessed indefinitely; this
-// guarantees every file in dir is picked up within one interval regardless.
+// guarantees every file in the folder is picked up within one interval
+// regardless.
 var scanInterval = 20 * time.Second
 
-// Run watches dir for PDFs, waits for each to stop growing (scanners write
-// incrementally), then calls handle exactly once per path for the lifetime
-// of this call. It picks up PDFs already sitting in dir at startup, reacts
-// to live filesystem events, and also re-scans dir periodically as a
-// backstop in case an event is missed. It blocks until ctx is cancelled or
-// dir can no longer be watched — the caller uses ctx to restart watching a
-// different directory after the upload folder is reconfigured.
-func Run(ctx context.Context, dir string, handle func(path string)) error {
-	w := &Watcher{seen: map[string]bool{}}
-	return w.run(ctx, dir, handle)
+// remoteScanInterval is how often an ownCloud folder is listed. It has no
+// change events to react to, so this is the delay before a new scan is
+// noticed.
+var remoteScanInterval = 30 * time.Second
+
+// Stability polling: a file is handled once its size and modification time
+// have not changed for two consecutive checks, so a scan that is still being
+// written is not read half-finished. Slower for ownCloud, where each check
+// is a request.
+var (
+	localStableInterval  = 500 * time.Millisecond
+	remoteStableInterval = 2 * time.Second
+	stableChecks         = 120
+)
+
+// Run watches the top level of f for PDFs, waits for each to stop growing
+// (scanners write incrementally), then calls handle exactly once per path
+// for the lifetime of this call. handle receives the path relative to f's
+// root. It picks up PDFs already sitting in the folder at startup and
+// re-lists it periodically; for a folder on this machine it also reacts to
+// live filesystem events. It blocks until ctx is cancelled or the folder can
+// no longer be watched — the caller uses ctx to restart watching a different
+// folder after the upload folder is reconfigured.
+func Run(ctx context.Context, f storage.FS, handle func(rel string)) error {
+	if u, ok := f.(*storage.Union); ok {
+		return runUnion(ctx, u, handle)
+	}
+	w := &Watcher{f: f, seen: map[string]bool{}}
+	if local, ok := f.(*storage.Local); ok {
+		return w.runLocal(ctx, local, handle)
+	}
+	return w.runPolling(ctx, handle)
 }
 
-func (w *Watcher) run(ctx context.Context, dir string, handle func(path string)) error {
+// runUnion watches each folder of a union on its own, as that kind of folder
+// is best watched (events on this machine, polling in ownCloud), and reports
+// files with the folder's name in front of their path. One folder that can't
+// be watched doesn't stop the others.
+func runUnion(ctx context.Context, u *storage.Union, handle func(rel string)) error {
+	var wg sync.WaitGroup
+	for _, m := range u.Mounts() {
+		wg.Add(1)
+		go func(m storage.Mount) {
+			defer wg.Done()
+			err := Run(ctx, m.FS, func(rel string) { handle(storage.Join(m.Name, rel)) })
+			if err != nil {
+				log.Printf("watcher for folder %s stopped: %v", m.Name, err)
+			}
+		}(m)
+	}
+	wg.Wait()
+	return nil
+}
+
+func (w *Watcher) runPolling(ctx context.Context, handle func(rel string)) error {
+	w.scan(ctx, handle)
+	ticker := time.NewTicker(remoteScanInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			w.scan(ctx, handle)
+		}
+	}
+}
+
+func (w *Watcher) runLocal(ctx context.Context, local *storage.Local, handle func(rel string)) error {
 	fw, err := fsnotify.NewWatcher()
 	if err != nil {
 		return err
 	}
 	defer fw.Close()
 
-	if err := fw.Add(dir); err != nil {
+	if err := fw.Add(local.Root()); err != nil {
 		return err
 	}
 
-	w.scan(dir, handle)
+	w.scan(ctx, handle)
 
 	ticker := time.NewTicker(scanInterval)
 	defer ticker.Stop()
@@ -59,7 +119,7 @@ func (w *Watcher) run(ctx context.Context, dir string, handle func(path string))
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			w.scan(dir, handle)
+			w.scan(ctx, handle)
 		case event, ok := <-fw.Events:
 			if !ok {
 				return nil
@@ -67,7 +127,11 @@ func (w *Watcher) run(ctx context.Context, dir string, handle func(path string))
 			if event.Op&(fsnotify.Create|fsnotify.Write) == 0 || !isPDF(event.Name) {
 				continue
 			}
-			w.dispatch(event.Name, handle)
+			rel, err := filepath.Rel(local.Root(), event.Name)
+			if err != nil || strings.Contains(rel, string(filepath.Separator)) {
+				continue
+			}
+			w.dispatch(ctx, rel, handle)
 		case err, ok := <-fw.Errors:
 			if !ok {
 				return nil
@@ -77,68 +141,83 @@ func (w *Watcher) run(ctx context.Context, dir string, handle func(path string))
 	}
 }
 
-// scan lists dir and dispatches every PDF found. Already-dispatched paths
-// are deduped via seen, so repeated calls only pick up genuinely new files.
-func (w *Watcher) scan(dir string, handle func(path string)) {
-	entries, err := os.ReadDir(dir)
+// scan lists the folder and dispatches every PDF found. Already-dispatched
+// paths are deduped via seen, so repeated calls only pick up genuinely new
+// files.
+func (w *Watcher) scan(ctx context.Context, handle func(rel string)) {
+	entries, err := w.f.List(ctx, "")
 	if err != nil {
-		log.Printf("scan %s: %v", dir, err)
+		if ctx.Err() == nil {
+			log.Printf("scan upload folder: %v", err)
+		}
 		return
 	}
 	for _, e := range entries {
-		if e.IsDir() || !isPDF(e.Name()) {
+		if e.IsDir || !isPDF(e.Name) {
 			continue
 		}
-		w.dispatch(filepath.Join(dir, e.Name()), handle)
+		w.dispatch(ctx, e.Name, handle)
 	}
 }
 
-func (w *Watcher) dispatch(path string, handle func(path string)) {
+func (w *Watcher) dispatch(ctx context.Context, rel string, handle func(rel string)) {
 	w.mu.Lock()
-	if w.seen[path] {
+	if w.seen[rel] {
 		w.mu.Unlock()
 		return
 	}
-	w.seen[path] = true
+	w.seen[rel] = true
 	w.mu.Unlock()
 
 	go func() {
-		if waitUntilStable(path) {
-			handle(path)
+		if waitUntilStable(ctx, w.f, rel) {
+			handle(rel)
 		} else {
 			w.mu.Lock()
-			delete(w.seen, path)
+			delete(w.seen, rel)
 			w.mu.Unlock()
 		}
 	}()
 }
 
-// waitUntilStable polls path's size until it stops changing for two
-// consecutive checks, so we don't read a scan mid-write. Gives up after ~60s.
-func waitUntilStable(path string) bool {
-	var lastSize int64 = -1
-	stableCount := 0
-	for i := 0; i < 120; i++ {
-		info, err := os.Stat(path)
+// waitUntilStable polls the file until its size and modification time stop
+// changing for two consecutive checks. It gives up when the file vanishes,
+// ctx ends, or after stableChecks checks.
+func waitUntilStable(ctx context.Context, f storage.FS, rel string) bool {
+	interval := localStableInterval
+	if f.Kind() != storage.KindLocal {
+		interval = remoteStableInterval
+	}
+
+	var last storage.Entry
+	var haveLast bool
+	stable := 0
+	for i := 0; i < stableChecks; i++ {
+		e, err := f.Stat(ctx, rel)
 		if err != nil {
 			return false
 		}
-		if info.Size() > 0 && info.Size() == lastSize {
-			stableCount++
-			if stableCount >= 2 {
+		if e.Size > 0 && haveLast && e.Size == last.Size && e.ModTime.Equal(last.ModTime) {
+			stable++
+			if stable >= 2 {
 				return true
 			}
 		} else {
-			stableCount = 0
+			stable = 0
 		}
-		lastSize = info.Size()
-		time.Sleep(500 * time.Millisecond)
+		last, haveLast = e, true
+
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(interval):
+		}
 	}
-	return lastSize > 0
+	return haveLast && last.Size > 0
 }
 
 func isPDF(name string) bool {
-	if strings.HasPrefix(filepath.Base(name), ".") {
+	if storage.IsHidden(filepath.Base(name)) {
 		return false
 	}
 	return strings.EqualFold(filepath.Ext(name), ".pdf")

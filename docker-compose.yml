@@ -54,6 +54,12 @@ services:
   docifier:
     build: .
     restart: unless-stopped
+    # Runs as the unprivileged user docifier (UID/GID 10001) and needs no
+    # Linux capabilities.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       ollama:
         condition: service_healthy
@@ -63,13 +69,28 @@ services:
         condition: service_healthy
     ports:
       - "8787:8787"
+    environment:
+      # Who may log in: "username:hash" entries separated by ";". Create the
+      # hash at http://localhost:8787/password (it shows the form with every
+      # "$" doubled, as Compose needs) or with `docifier hash-password`.
+      - DOCIFIER_USERS=${DOCIFIER_USERS:-}
+      # Optional: protects the stored ownCloud app passwords. Without it a
+      # random key is kept next to the database, in the docifier_db volume.
+      - DOCIFIER_SECRET_KEY=${DOCIFIER_SECRET_KEY:-}
     volumes:
-      - ${UPLOAD_DIR}:/data/upload
-      - ${ARCHIVE_DIR}:/data/archive
+      # Folders on the server that users may choose as upload/archive folder.
+      # Each user is confined to their own subfolder (see -local-root below);
+      # users who keep their files in ownCloud don't need this.
+      # The container runs as UID/GID 10001, so this host folder must be
+      # writable by it: `sudo chown -R 10001:10001 ./data` (Linux; Docker
+      # Desktop on macOS/Windows maps ownership automatically).
+      - ${DATA_DIR:-./data}:/data/users
       - docifier_db:/data/db
+      # A configuration file works too (users as JSON, see README):
+      # - ./docifier.json:/config/docifier.json:ro
+      # and add "-config=/config/docifier.json" to the command below.
     command:
-      - -upload-dir=/data/upload
-      - -archive-dir=/data/archive
+      - -local-root=/data/users/{user}
       - -db=/data/db/docifier.db
       - -ollama-host=${OLLAMA_HOST:-http://ollama:11434}
       - -ocr-host=${OCR_HOST:-http://ocr:8000}

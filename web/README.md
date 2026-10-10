@@ -6,7 +6,7 @@ backend's JSON API (`/api/...`) and is normally built straight into the
 
 ## Development
 
-Run the Go backend separately (`go run ./cmd/docifier -upload-dir ... -archive-dir ...`,
+Run the Go backend separately (`DOCIFIER_USERS=... go run ./cmd/docifier`,
 listening on `:8787`), then:
 
 ```sh
