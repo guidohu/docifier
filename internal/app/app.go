@@ -458,14 +458,30 @@ func (u *UserState) start() {
 
 // SyncArchive starts a background re-index of the user's archive unless one
 // is already running or no archive is set up. It's how both an archive
-// change and the review UI's manual "sync" button trigger indexing.
+// change and the review UI's "index missing" button trigger indexing.
 func (u *UserState) SyncArchive() bool {
+	return u.IndexArchive(index.Missing)
+}
+
+// IndexArchive starts a background run in the given mode, unless one is
+// already running or no archive is set up.
+func (u *UserState) IndexArchive(mode index.Mode) bool {
 	archive := u.Archive()
 	if archive == nil {
 		return false
 	}
 	m := u.app.opts.Models
-	return u.Tracker.Start(u.app.DB, u.name, u.app.client, u.app.ocrClient, m.EmbedModel, u.app.opts.MaxPages, u.app.opts.RenderDPI, archive)
+	return u.Tracker.StartMode(mode, u.app.DB, u.name, u.app.client, u.app.ocrClient, m.EmbedModel, u.app.opts.MaxPages, u.app.opts.RenderDPI, archive)
+}
+
+// ScanArchive lists the user's archive in the background to update how many
+// of its documents are indexed, without indexing anything.
+func (u *UserState) ScanArchive() bool {
+	archive := u.Archive()
+	if archive == nil {
+		return false
+	}
+	return u.Tracker.Scan(archive)
 }
 
 // watching reports whether the upload watcher is running.
@@ -737,6 +753,8 @@ func (a *App) UpdateSettings(ctx context.Context, user string, in SettingsInput)
 		u.reconcileWatcher()
 	}
 	if archivesChanged || (credsChanged && containsKind(next.Archives, storage.KindOwnCloud)) {
+		// A run (even a paused one) still works on the old archive.
+		u.Tracker.Stop()
 		u.SyncArchive()
 	}
 	return next, nil

@@ -76,6 +76,22 @@ export function triggerArchiveSync() {
   return request('/api/archive/sync', { method: 'POST' })
 }
 
+// Lists the archive again to update how many documents are indexed.
+export function scanArchive() {
+  return request('/api/archive/scan', { method: 'POST' })
+}
+
+// Starts indexing: mode "missing" adds what is not indexed yet, "full" reads
+// every document again.
+export function indexArchive(mode) {
+  return request('/api/archive/index', { method: 'POST', body: JSON.stringify({ mode }) })
+}
+
+// action: "pause" | "resume" | "stop"
+export function controlArchiveIndexing(action) {
+  return request(`/api/archive/${action}`, { method: 'POST' })
+}
+
 export function thumbnailUrl(id) {
   return `/thumbnail/${id}`
 }

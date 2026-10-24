@@ -88,7 +88,13 @@ on to follow a date convention:
 - **Rejected** — rejected files stay in the upload folder and are listed
   here; they are not picked up again after a restart, only by a manual
   **Reprocess**.
-- **Archive** — index status, a re-scan button and a browser for the archive.
+- **Archive** — how many documents of the archive are indexed and how many
+  are not, and a browser for the archive. **Scan archive** lists it again to
+  update those numbers (nothing is indexed). **Index missing documents** reads
+  the ones not indexed yet; **Full re-index** reads everything again (e.g. after
+  changing the embedding model) and drops entries of files that are gone. A
+  running index can be **paused**, resumed or stopped; what is already indexed
+  stays, and suggestions keep using the index meanwhile.
 - **Settings** — your upload and archive folders (on the server or in ownCloud); the shared models are shown read-only.
 - **Log out** — top right; the page also shows who is logged in.
 

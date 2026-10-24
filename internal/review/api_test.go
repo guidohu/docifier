@@ -808,6 +808,44 @@ func TestHandleAPIArchiveStatusAndSync(t *testing.T) {
 	}
 }
 
+func TestArchiveScanShowsHowManyDocumentsAreNotIndexed(t *testing.T) {
+	e := newEnv(t)
+	c := e.as(alice)
+	u := e.srv.App.User(alice)
+	status := func() archiveStatusDTO {
+		var s archiveStatusDTO
+		json.Unmarshal(c.get("/api/archive/status").Body.Bytes(), &s)
+		return s
+	}
+	waitIdle := func() {
+		for i := 0; i < 300 && (u.Tracker.Snapshot().Running || u.Tracker.Snapshot().Scanning); i++ {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitIdle()
+	os.WriteFile(filepath.Join(e.archiveDir, "a.txt"), []byte("a"), 0o644)
+	os.WriteFile(filepath.Join(e.archiveDir, "b.txt"), []byte("b"), 0o644)
+	e.srv.App.DB.InsertCatalogEntry(alice, store.CatalogEntry{Path: "a.txt", Dir: ".", Filename: "a.txt", EmbeddingSource: "content"})
+
+	if rec := c.do("POST", "/api/archive/scan", nil); rec.Code != 200 {
+		t.Fatalf("scan = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	waitIdle()
+	if s := status(); !s.Scanned || s.Files != 2 || s.Indexed != 1 || s.NotIndexed != 1 {
+		t.Errorf("after scan: %+v", s)
+	}
+
+	// Pause, resume and stop with nothing running are harmless.
+	for _, action := range []string{"pause", "resume", "stop"} {
+		if rec := c.do("POST", "/api/archive/"+action, nil); rec.Code != 200 {
+			t.Errorf("%s = %d", action, rec.Code)
+		}
+	}
+	if rec := c.do("POST", "/api/archive/index", map[string]string{"mode": "bogus"}); rec.Code != 400 {
+		t.Errorf("unknown mode = %d, want 400", rec.Code)
+	}
+}
+
 func TestArchiveCountsAreThePersonsOwn(t *testing.T) {
 	e := newEnv(t)
 	e.srv.App.DB.InsertCatalogEntry(alice, store.CatalogEntry{Path: "a.pdf", Dir: ".", Filename: "a.pdf", EmbeddingSource: "path"})

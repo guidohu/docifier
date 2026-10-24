@@ -20,6 +20,7 @@ import (
 
 	"docifier/internal/app"
 	"docifier/internal/auth"
+	"docifier/internal/index"
 	"docifier/internal/storage"
 	"docifier/internal/store"
 	"docifier/internal/suggest"
@@ -45,6 +46,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/pending/{id}/file", s.handleAPIPendingFile)
 	mux.HandleFunc("GET /api/archive/status", s.handleAPIArchiveStatus)
 	mux.HandleFunc("POST /api/archive/sync", s.handleAPIArchiveSync)
+	mux.HandleFunc("POST /api/archive/scan", s.handleAPIArchiveScan)
+	mux.HandleFunc("POST /api/archive/index", s.handleAPIArchiveIndex)
+	mux.HandleFunc("POST /api/archive/pause", s.handleAPIArchiveControl)
+	mux.HandleFunc("POST /api/archive/resume", s.handleAPIArchiveControl)
+	mux.HandleFunc("POST /api/archive/stop", s.handleAPIArchiveControl)
 	mux.HandleFunc("GET /api/archive/browse", s.handleAPIArchiveBrowse)
 	mux.HandleFunc("GET /api/archive/file", s.handleAPIArchiveFile)
 	mux.HandleFunc("GET /api/settings", s.handleAPIGetSettings)
@@ -559,13 +565,29 @@ type archiveStatusDTO struct {
 	Archive      string `json:"archive"`
 	CatalogCount int    `json:"catalogCount"`
 	Running      bool   `json:"running"`
+	Full         bool   `json:"full"` // the current (or last) run re-indexes everything
+	Paused       bool   `json:"paused"`
+	Pausing      bool   `json:"pausing"`
 	Done         int    `json:"done"`
 	Total        int    `json:"total"`
 	LastAdded    int    `json:"lastAdded"`
+	LastDone     int    `json:"lastDone"`
 	LastErr      string `json:"lastErr,omitempty"`
+	LastStopped  bool   `json:"lastStopped"`
 	HasRunOnce   bool   `json:"hasRunOnce"`
 	StartedAt    string `json:"startedAt,omitempty"`
 	FinishedAt   string `json:"finishedAt,omitempty"`
+
+	// What the archive holds, as of the last time it was listed (by a scan or
+	// a run); Scanned is false until then.
+	Scanned    bool   `json:"scanned"`
+	Scanning   bool   `json:"scanning"`
+	ScanErr    string `json:"scanErr,omitempty"`
+	ScannedAt  string `json:"scannedAt,omitempty"`
+	Files      int    `json:"files"`      // documents in the archive
+	Indexed    int    `json:"indexed"`    // of those, in the index
+	NotIndexed int    `json:"notIndexed"` // of those, not in the index yet
+	NameOnly   int    `json:"nameOnly"`   // indexed by name only, as no text could be read
 }
 
 func (s *Server) archiveStatus(user string, u *app.UserState) (archiveStatusDTO, error) {
@@ -575,10 +597,20 @@ func (s *Server) archiveStatus(user string, u *app.UserState) (archiveStatusDTO,
 	}
 	st := u.Tracker.Snapshot()
 	settings := u.Settings()
+	cov, err := u.Tracker.Coverage(s.App.DB, user)
+	if err != nil {
+		return archiveStatusDTO{}, err
+	}
 	dto := archiveStatusDTO{
 		Archive: describeFolders(settings.Archives), CatalogCount: count,
-		Running: st.Running, Done: st.Done, Total: st.Total,
-		LastAdded: st.LastAdded, LastErr: st.LastErr, HasRunOnce: st.HasRunOnce,
+		Running: st.Running, Full: st.Mode == index.Full, Paused: st.Paused, Pausing: st.Pausing,
+		Done: st.Done, Total: st.Total,
+		LastAdded: st.LastAdded, LastDone: st.LastDone, LastErr: st.LastErr, LastStopped: st.LastStop, HasRunOnce: st.HasRunOnce,
+		Scanned: cov.Scanned, Scanning: st.Scanning, ScanErr: st.ScanErr,
+		Files: cov.Total, Indexed: cov.Indexed, NotIndexed: cov.Total - cov.Indexed, NameOnly: cov.NameOnly,
+	}
+	if !st.ScannedAt.IsZero() {
+		dto.ScannedAt = st.ScannedAt.Format("2006-01-02 15:04:05")
 	}
 	if !st.StartedAt.IsZero() {
 		dto.StartedAt = st.StartedAt.Format("2006-01-02 15:04:05")
@@ -635,6 +667,63 @@ func (s *Server) handleAPIArchiveStatus(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleAPIArchiveSync(w http.ResponseWriter, r *http.Request) {
 	user, u := s.userOf(r)
 	u.SyncArchive()
+	dto, err := s.archiveStatus(user, u)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// handleAPIArchiveScan lists the archive again to update how many documents
+// are indexed; it doesn't index anything.
+func (s *Server) handleAPIArchiveScan(w http.ResponseWriter, r *http.Request) {
+	user, u := s.userOf(r)
+	u.ScanArchive()
+	s.writeArchiveStatus(w, user, u)
+}
+
+// handleAPIArchiveIndex starts a run: {"mode": "missing"} (the default)
+// indexes what is not indexed yet, {"mode": "full"} reads everything again.
+func (s *Server) handleAPIArchiveIndex(w http.ResponseWriter, r *http.Request) {
+	user, u := s.userOf(r)
+	var in struct {
+		Mode string `json:"mode"`
+	}
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+	}
+	mode := index.Missing
+	switch in.Mode {
+	case "", "missing":
+	case "full":
+		mode = index.Full
+	default:
+		writeJSONError(w, http.StatusBadRequest, "mode must be \"missing\" or \"full\"")
+		return
+	}
+	u.IndexArchive(mode)
+	s.writeArchiveStatus(w, user, u)
+}
+
+// handleAPIArchiveControl pauses, resumes or stops the running indexing.
+func (s *Server) handleAPIArchiveControl(w http.ResponseWriter, r *http.Request) {
+	user, u := s.userOf(r)
+	switch stdpath.Base(r.URL.Path) {
+	case "pause":
+		u.Tracker.Pause()
+	case "resume":
+		u.Tracker.Resume()
+	case "stop":
+		u.Tracker.Stop()
+	}
+	s.writeArchiveStatus(w, user, u)
+}
+
+func (s *Server) writeArchiveStatus(w http.ResponseWriter, user string, u *app.UserState) {
 	dto, err := s.archiveStatus(user, u)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())

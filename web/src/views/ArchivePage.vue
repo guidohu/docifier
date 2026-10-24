@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { fetchArchiveStatus, triggerArchiveSync } from '../api.js'
+import { controlArchiveIndexing, fetchArchiveStatus, indexArchive, scanArchive } from '../api.js'
 import ArchiveBrowser from '../components/ArchiveBrowser.vue'
 import NoFolders from '../components/NoFolders.vue'
 import { settingsState } from '../settingsStore.js'
@@ -8,6 +8,7 @@ import { settingsState } from '../settingsStore.js'
 const status = ref(null)
 const loading = ref(true)
 const error = ref('')
+const confirmFull = ref(false)
 let timer = null
 
 const percent = computed(() => {
@@ -28,7 +29,7 @@ async function load() {
 }
 
 function syncPolling() {
-  const shouldPoll = status.value?.running
+  const shouldPoll = status.value?.running || status.value?.scanning
   if (shouldPoll && !timer) {
     timer = setInterval(load, 1200)
   } else if (!shouldPoll && timer) {
@@ -37,14 +38,25 @@ function syncPolling() {
   }
 }
 
-async function rescan() {
+// Runs a server call that returns the new status, and keeps it up to date.
+async function act(call, failure) {
   error.value = ''
   try {
-    status.value = await triggerArchiveSync()
+    status.value = await call()
     syncPolling()
   } catch (e) {
-    error.value = e.message || 'Failed to start re-scan.'
+    error.value = e.message || failure
   }
+}
+
+const rescan = () => act(scanArchive, 'Failed to scan the archive.')
+const indexMissing = () => act(() => indexArchive('missing'), 'Failed to start indexing.')
+const pause = () => act(() => controlArchiveIndexing('pause'), 'Failed to pause.')
+const resume = () => act(() => controlArchiveIndexing('resume'), 'Failed to resume.')
+const stop = () => act(() => controlArchiveIndexing('stop'), 'Failed to stop.')
+function fullReindex() {
+  confirmFull.value = false
+  return act(() => indexArchive('full'), 'Failed to start the re-index.')
 }
 
 // The archive page needs an archive folder (an upload folder is not required).
@@ -80,31 +92,88 @@ onUnmounted(() => timer && clearInterval(timer))
         <code>{{ status.archive }}</code>
       </div>
 
-      <div class="count">
-        <span class="count-num">{{ status.catalogCount }}</span>
-        <span class="label">documents indexed</span>
+      <div v-if="status.scanned" class="counts">
+        <div class="count">
+          <span class="count-num">{{ status.indexed }}</span>
+          <span class="label">indexed</span>
+        </div>
+        <div class="count">
+          <span class="count-num" :class="{ warn: status.notIndexed > 0 }">{{ status.notIndexed }}</span>
+          <span class="label">not indexed</span>
+        </div>
+        <div class="count">
+          <span class="count-num muted">{{ status.files }}</span>
+          <span class="label">documents in the archive</span>
+        </div>
       </div>
+      <div v-else class="count">
+        <span class="count-num">{{ status.catalogCount }}</span>
+        <span class="label">documents indexed &middot; scan the archive to see how many are missing</span>
+      </div>
+      <p v-if="status.scanned && status.nameOnly" class="label name-only">
+        {{ status.nameOnly }} of the indexed documents are known by their name only, because
+        no text could be read from them.
+      </p>
 
       <div v-if="status.running" class="progress-block">
         <div class="label">
-          Indexing in progress&hellip; {{ status.done }} / {{ status.total }}
+          <template v-if="status.paused">
+            {{ status.pausing ? 'Pausing after the current document' : 'Paused' }}
+          </template>
+          <template v-else>
+            {{ status.full ? 'Re-indexing everything' : 'Indexing' }} in progress&hellip;
+          </template>
+          {{ status.done }} / {{ status.total }}
         </div>
-        <div class="progress"><div :style="{ width: percent + '%' }" /></div>
+        <div class="progress" :class="{ paused: status.paused }"><div :style="{ width: percent + '%' }" /></div>
+        <div class="actions">
+          <button v-if="!status.paused" class="btn" @click="pause">Pause</button>
+          <button v-else class="btn btn-primary" @click="resume">Resume</button>
+          <button class="btn" @click="stop">Stop</button>
+        </div>
       </div>
 
       <template v-else>
-        <button class="btn btn-primary" @click="rescan">Re-scan archive now</button>
+        <div class="actions">
+          <button class="btn" :disabled="status.scanning" @click="rescan">
+            {{ status.scanning ? 'Scanning…' : 'Scan archive' }}
+          </button>
+          <button
+            class="btn btn-primary"
+            :disabled="status.scanning || (status.scanned && status.notIndexed === 0 && !status.nameOnly)"
+            @click="indexMissing"
+          >
+            Index missing documents
+          </button>
+          <button class="btn" :disabled="status.scanning" @click="confirmFull = true">Full re-index</button>
+        </div>
+        <div v-if="confirmFull" class="confirm">
+          <p>
+            This reads every document in the archive again, which can take a long time for a
+            large archive. Suggestions keep working from the current index meanwhile, and you
+            can pause it. Continue?
+          </p>
+          <div class="actions">
+            <button class="btn btn-primary" @click="fullReindex">Start full re-index</button>
+            <button class="btn" @click="confirmFull = false">Cancel</button>
+          </div>
+        </div>
+        <p v-if="status.scanErr" class="label last-run err-inline">Scan failed: {{ status.scanErr }}</p>
+        <p v-else-if="status.scannedAt" class="label last-run">Archive last scanned {{ status.scannedAt }}</p>
         <p v-if="status.hasRunOnce" class="label last-run">
-          Last run finished {{ status.finishedAt }} &middot; added {{ status.lastAdded }} new document(s)
+          <template v-if="status.lastStopped">Last run was stopped {{ status.finishedAt }}</template>
+          <template v-else>Last run finished {{ status.finishedAt }}</template>
+          &middot; read {{ status.lastDone }} document(s), {{ status.lastAdded }} of them new
           <span v-if="status.lastErr" class="err-inline">— {{ status.lastErr }}</span>
         </p>
       </template>
     </div>
 
     <p class="footnote">
-      Scans the archive root for files not yet indexed and adds them, using each file's
-      path and name as the training signal for future suggestions. Run it again any time
-      you've added or reorganized files directly in the archive outside of this app.
+      <b>Scan</b> lists the archive to update the numbers above; it changes nothing.
+      <b>Index missing documents</b> reads the ones not indexed yet. <b>Full re-index</b> reads
+      everything again, e.g. after changing the embedding model. Scan again whenever you've added
+      or reorganized files directly in the archive outside of this app.
     </p>
 
     <h2 class="section-title">Browse archive</h2>
@@ -165,11 +234,58 @@ onUnmounted(() => timer && clearInterval(timer))
   font-size: 0.82rem;
 }
 
+.counts {
+  display: flex;
+  gap: 2.2rem;
+  flex-wrap: wrap;
+  margin-bottom: 1.2rem;
+}
+
 .count {
   display: flex;
   align-items: baseline;
   gap: 0.5rem;
-  margin-bottom: 1.2rem;
+  margin-bottom: 0.4rem;
+}
+
+.counts .count {
+  margin-bottom: 0;
+}
+
+.count-num.warn {
+  color: var(--danger);
+}
+
+.count-num.muted {
+  color: var(--text-muted);
+}
+
+.name-only {
+  margin: 0 0 1.2rem;
+}
+
+.actions {
+  display: flex;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  margin-top: 1rem;
+}
+
+.confirm {
+  margin-top: 1rem;
+  padding: 0.8rem 1rem;
+  background: var(--surface-muted);
+  border-radius: var(--radius-sm);
+  font-size: 0.88rem;
+  max-width: 60ch;
+}
+
+.confirm p {
+  margin: 0;
+}
+
+.progress.paused > div {
+  background: var(--text-faint);
 }
 
 .count-num {
