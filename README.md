@@ -459,21 +459,26 @@ upload/archive folders — is handed to the **first user** in the configuration
 
 ## Published images
 
-The workflow in `.github/workflows/docker.yml` tests the code and builds two
-images, publishing them to the GitHub Container Registry on pushes to `main`
-and on `v*` tags (pull requests only check that they build):
+The workflow in `.github/workflows/docker.yml` tests the code and builds the
+images below, publishing them to the GitHub Container Registry on pushes to
+`main` and on `v*` tags (pull requests only check that they build):
 
-| Image | Contents |
-|---|---|
-| `ghcr.io/<owner>/docifier` | The backend with the review UI embedded — one image, so there is no separate frontend |
-| `ghcr.io/<owner>/docifier-ocr` | The OCR sidecar (Surya) |
+| Image | Tags | Contents |
+|---|---|---|
+| `ghcr.io/<owner>/docifier` | `latest`, … | The backend with the review UI embedded — one image, so there is no separate frontend |
+| `ghcr.io/<owner>/docifier-ocr` | `latest`, … | The OCR sidecar (Surya), on the CPU |
+| `ghcr.io/<owner>/docifier-ocr` | `latest-xpu`, … | The OCR sidecar on Intel GPUs (PyTorch XPU, see `docker-compose.intel.yml`); amd64 only |
+| `ghcr.io/<owner>/docifier-ollama` | `latest-intel`, … | Ollama with Intel's Vulkan driver, for Intel GPUs; amd64 only. On the CPU, use the official `ollama/ollama` |
+| `ghcr.io/<owner>/docifier-smb` | `latest`, … | The Samba sidecar for SMB scanner folders |
 
-Both are built for `linux/amd64` and `linux/arm64` and tagged with the branch
-name, the short commit sha, `latest` (default branch) and, for `v1.2.3` tags,
-`1.2.3` and `1.2`. To run published images instead of building locally,
-replace the `build:` entries of the `docifier` and `ocr` services in
-`docker-compose.yml` with the matching `image:`. A new package is private
-until you make it public under the repository's *Packages* settings.
+Images are built for `linux/amd64` and `linux/arm64` unless noted, and tagged
+with the branch name, the short commit sha, `latest` (default branch) and,
+for `v1.2.3` tags, `1.2.3` and `1.2` — the Intel GPU variants with `-xpu` or
+`-intel` appended (`main-xpu`, `sha-1a2b3c4-xpu`, `1.2.3-xpu`, …). To run
+published images instead of building locally, replace the `build:` entries
+of the services in `docker-compose.yml` (and `docker-compose.intel.yml`)
+with the matching `image:`. A new package is private until you make it
+public under the repository's *Packages* settings.
 
 ## Run from source (without Docker)
 

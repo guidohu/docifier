@@ -5,12 +5,18 @@ name: Docker images
 #
 #   docifier      the Go backend with the Vue UI embedded in the binary
 #                 (so there is no separate frontend image), ./Dockerfile
-#   docifier-ocr  the Python/Surya OCR sidecar, ./ocrservice/Dockerfile
+#   docifier-ocr  the Python/Surya OCR sidecar, ./ocrservice/Dockerfile, in
+#                 two variants: CPU (plain tags) and Intel GPU (PyTorch XPU,
+#                 tags ending in -xpu, e.g. latest-xpu; amd64 only)
+#   docifier-ollama  Ollama with Intel's Vulkan driver, ./ollamaservice/Dockerfile
+#                 (tags ending in -intel, e.g. latest-intel; amd64 only). On
+#                 the CPU, the official ollama/ollama image is used instead.
 #   docifier-smb  the Samba sidecar for SMB scanner folders, ./smbservice/Dockerfile
 #
 # Tags: branch name, pull request number, git tag (v1.2.3 -> 1.2.3 and
-# 1.2), short commit sha, and `latest` for the default branch. Pull requests
-# only build (amd64) to check that the images still build; nothing is pushed.
+# 1.2), short commit sha, and `latest` for the default branch — each with the
+# variant's suffix, if any. Pull requests only build (amd64) to check that
+# the images still build; nothing is pushed.
 
 on:
   push:
@@ -46,26 +52,61 @@ jobs:
     permissions:
       contents: read
       packages: write
+    name: images (${{ matrix.variant }})
     strategy:
       fail-fast: false
       matrix:
+        # variant: names the job and its build cache. suffix: appended to
+        # every tag. platforms: what pushes build (pull requests: amd64).
+        # free-disk: the image is too big for the runner's free disk as is.
         include:
-          - image: docifier
+          - variant: docifier
+            image: docifier
             context: .
             file: ./Dockerfile
-          - image: docifier-ocr
+            platforms: linux/amd64,linux/arm64
+          - variant: docifier-ocr
+            image: docifier-ocr
             context: ./ocrservice
             file: ./ocrservice/Dockerfile
-          - image: docifier-smb
+            platforms: linux/amd64,linux/arm64
+          # Intel GPU build of the OCR sidecar (see docker-compose.intel.yml);
+          # PyTorch's XPU wheels exist for x86-64 only.
+          - variant: docifier-ocr-xpu
+            image: docifier-ocr
+            context: ./ocrservice
+            file: ./ocrservice/Dockerfile
+            build-args: TORCH_VARIANT=xpu
+            suffix: -xpu
+            platforms: linux/amd64
+            free-disk: true
+          - variant: docifier-ollama-intel
+            image: docifier-ollama
+            context: ./ollamaservice
+            file: ./ollamaservice/Dockerfile
+            suffix: -intel
+            platforms: linux/amd64
+          - variant: docifier-smb
+            image: docifier-smb
             context: ./smbservice
             file: ./smbservice/Dockerfile
+            platforms: linux/amd64,linux/arm64
     steps:
       - uses: actions/checkout@v4
 
+      # PyTorch's XPU build and Intel's GPU runtime take several GB; the
+      # runner's preinstalled SDKs that aren't needed here make room.
+      - name: Free disk space
+        if: matrix.free-disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
+          df -h /
+
       # Emulation for the arm64 build (Apple silicon, Raspberry Pi, ...);
-      # pull requests only build amd64 and skip it.
+      # pull requests and amd64-only variants skip it.
       - uses: docker/setup-qemu-action@v3
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && contains(matrix.platforms, 'arm64')
 
       - uses: docker/setup-buildx-action@v3
 
@@ -80,6 +121,8 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image }}
+          # The variant's suffix on every tag, latest included (latest-xpu).
+          flavor: ${{ matrix.suffix && format('suffix={0},onlatest=true', matrix.suffix) || '' }}
           tags: |
             type=ref,event=branch
             type=ref,event=pr
@@ -92,12 +135,13 @@ jobs:
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
-          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+          build-args: ${{ matrix.build-args }}
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || matrix.platforms }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           # No attestation manifests: they show up as extra "unknown/unknown"
           # platforms next to the real ones in the registry.
           provenance: false
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,scope=${{ matrix.image }},mode=max
+          cache-from: type=gha,scope=${{ matrix.variant }}
+          cache-to: type=gha,scope=${{ matrix.variant }},mode=max
