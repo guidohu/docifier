@@ -28,12 +28,15 @@ func TestDirStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	count, size := dirStats(context.Background(), f, "")
+	count, size, indexed := dirStats(context.Background(), f, "", map[string]string{"sub/b.pdf": "content", "gone.pdf": "path"})
 	if count != 2 {
 		t.Errorf("got count %d want 2", count)
 	}
 	if size != 7 {
 		t.Errorf("got size %d want 7", size)
+	}
+	if indexed != 1 {
+		t.Errorf("got %d indexed, want 1", indexed)
 	}
 }
 

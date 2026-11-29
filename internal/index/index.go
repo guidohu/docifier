@@ -7,13 +7,16 @@ import (
 	"fmt"
 	"log"
 	stdpath "path"
+	"sort"
 	"strings"
+	"time"
 
 	"docifier/internal/extract"
 	"docifier/internal/ocr"
 	"docifier/internal/ollama"
 	"docifier/internal/storage"
 	"docifier/internal/store"
+	"docifier/internal/timing"
 	"docifier/internal/vec"
 )
 
@@ -37,6 +40,8 @@ type Hooks struct {
 	Walked func(paths []string)
 	// Progress reports how many of the files to index are done.
 	Progress func(done, total int)
+	// Started is told each file as its indexing begins.
+	Started func(rel string)
 	// Wait is called before each file; it may block (e.g. while paused), and
 	// ends the run by returning an error.
 	Wait func(ctx context.Context) error
@@ -70,9 +75,13 @@ func Sync(ctx context.Context, db *store.DB, user string, client *ollama.Client,
 // is stopped half way); only a Full run that completes drops the entries of
 // files that no longer exist.
 func Run(ctx context.Context, db *store.DB, user string, client *ollama.Client, ocrClient *ocr.Client, embedModel string, maxPages int, dpi float64, archive storage.FS, h Hooks) (res Result, err error) {
-	paths, err := Scan(ctx, archive)
+	files, err := scanFiles(ctx, archive)
 	if err != nil {
 		return res, err
+	}
+	paths := make([]string, len(files))
+	for i, f := range files {
+		paths[i] = f.rel
 	}
 	if h.Walked != nil {
 		h.Walked(paths)
@@ -82,14 +91,19 @@ func Run(ctx context.Context, db *store.DB, user string, client *ollama.Client, 
 	if err != nil {
 		return res, fmt.Errorf("check catalog: %w", err)
 	}
-	var todo []string
-	for _, rel := range paths {
-		if h.Mode == Full || sources[rel] != "content" {
-			todo = append(todo, rel)
+	var todo []scannedFile
+	covered := make(map[string]int) // per folder: files whose content embedding stays as is
+	for _, f := range files {
+		if h.Mode == Full || sources[f.rel] != "content" {
+			todo = append(todo, f)
+		} else {
+			covered[stdpath.Dir(f.rel)]++
 		}
 	}
+	todo = breadthFirst(todo, covered)
 
-	for i, rel := range todo {
+	for i, f := range todo {
+		rel := f.rel
 		if h.Wait != nil {
 			if err := h.Wait(ctx); err != nil {
 				return res, err
@@ -101,14 +115,18 @@ func Run(ctx context.Context, db *store.DB, user string, client *ollama.Client, 
 		if h.Progress != nil {
 			h.Progress(i, len(todo))
 		}
+		if h.Started != nil {
+			h.Started(rel)
+		}
 		_, exists := sources[rel]
 
 		dir := stdpath.Dir(rel)
 		filename := stdpath.Base(rel)
 
 		entry := store.CatalogEntry{Path: rel, Dir: dir, Filename: filename}
+		rec := timing.New()
 
-		text, extractErr := extractText(ctx, archive, rel, ocrClient, maxPages, dpi)
+		text, extractErr := extractText(ctx, archive, rel, ocrClient, maxPages, dpi, rec)
 		if extractErr != nil || strings.TrimSpace(text) == "" {
 			if extractErr != nil {
 				if err := ctx.Err(); err != nil {
@@ -116,14 +134,18 @@ func Run(ctx context.Context, db *store.DB, user string, client *ollama.Client, 
 				}
 				log.Printf("index: extract text for %s: %v (falling back to path embedding)", rel, extractErr)
 			}
+			start := time.Now()
 			embedding, err := client.Embed(ctx, embedModel, structuralText(dir, filename))
+			rec.Since(timing.Embed, start)
 			if err != nil {
 				return res, fmt.Errorf("embed %s: %w", rel, err)
 			}
 			entry.Embedding = vec.Encode(embedding)
 			entry.EmbeddingSource = "path"
 		} else {
+			start := time.Now()
 			embedding, err := client.Embed(ctx, embedModel, text)
+			rec.Since(timing.Embed, start)
 			if err != nil {
 				return res, fmt.Errorf("embed %s: %w", rel, err)
 			}
@@ -132,8 +154,13 @@ func Run(ctx context.Context, db *store.DB, user string, client *ollama.Client, 
 			entry.EmbeddingSource = "content"
 		}
 
+		start := time.Now()
 		if err := db.InsertCatalogEntry(user, entry); err != nil {
 			return res, fmt.Errorf("insert catalog entry %s: %w", rel, err)
+		}
+		rec.Since(timing.Save, start)
+		if err := db.RecordProcessing(user, store.StatsIndex, rel, rec); err != nil {
+			log.Printf("index: record statistics for %s: %v", rel, err)
 		}
 		res.Indexed++
 		if !exists {
@@ -162,29 +189,99 @@ func Run(ctx context.Context, db *store.DB, user string, client *ollama.Client, 
 	return res, nil
 }
 
-// Scan lists the files of the archive (relative paths), the ones a run
-// would index.
+// Scan lists the files of the archive (relative paths, in walk order), the
+// ones a run would index.
 func Scan(ctx context.Context, archive storage.FS) ([]string, error) {
-	var paths []string
+	files, err := scanFiles(ctx, archive)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, len(files))
+	for i, f := range files {
+		paths[i] = f.rel
+	}
+	return paths, nil
+}
+
+// scannedFile is a file found by the walk.
+type scannedFile struct {
+	rel     string
+	modTime time.Time
+}
+
+func scanFiles(ctx context.Context, archive storage.FS) ([]scannedFile, error) {
+	var files []scannedFile
 	err := storage.Walk(ctx, archive, "", func(rel string, e storage.Entry) error {
-		paths = append(paths, rel)
+		files = append(files, scannedFile{rel: rel, modTime: e.ModTime})
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("walk archive: %w", err)
 	}
-	return paths, nil
+	return files, nil
+}
+
+// breadthFirst orders the files to index so that every folder gets its first
+// document indexed before any folder gets its second, and so on. Retrieval
+// can only propose a folder (and learn its naming style) once at least one of
+// its documents is in the catalog, so a run that went folder by folder would
+// leave most of the archive invisible to suggestions until it was nearly
+// done; this way the whole taxonomy shows up early and fills in depth later.
+//
+// covered counts, per folder, the documents already indexed that this run
+// keeps: a folder that already has some is behind those that have none, so a
+// resumed run carries on the same pattern instead of starting over. Within a
+// folder the newest file goes first, as the best sample of how that folder is
+// named today; folders keep walk order among themselves.
+func breadthFirst(files []scannedFile, covered map[string]int) []scannedFile {
+	byDir := make(map[string][]scannedFile)
+	var dirs []string
+	for _, f := range files {
+		dir := stdpath.Dir(f.rel)
+		if _, ok := byDir[dir]; !ok {
+			dirs = append(dirs, dir)
+		}
+		byDir[dir] = append(byDir[dir], f)
+	}
+
+	type ranked struct {
+		f        scannedFile
+		round    int
+		dirOrder int
+	}
+	out := make([]ranked, 0, len(files))
+	for i, dir := range dirs {
+		group := byDir[dir]
+		sort.SliceStable(group, func(a, b int) bool { return group[a].modTime.After(group[b].modTime) })
+		for j, f := range group {
+			out = append(out, ranked{f: f, round: covered[dir] + j, dirOrder: i})
+		}
+	}
+	sort.SliceStable(out, func(a, b int) bool {
+		if out[a].round != out[b].round {
+			return out[a].round < out[b].round
+		}
+		return out[a].dirOrder < out[b].dirOrder
+	})
+
+	ordered := make([]scannedFile, len(out))
+	for i, r := range out {
+		ordered[i] = r.f
+	}
+	return ordered
 }
 
 // extractText reads a file's text, downloading it first if the archive is
-// not a folder on this machine.
-func extractText(ctx context.Context, archive storage.FS, rel string, ocrClient *ocr.Client, maxPages int, dpi float64) (string, error) {
+// not a folder on this machine; rec is told how long each step took.
+func extractText(ctx context.Context, archive storage.FS, rel string, ocrClient *ocr.Client, maxPages int, dpi float64, rec *timing.Recorder) (string, error) {
+	start := time.Now()
 	local, cleanup, err := storage.Fetch(ctx, archive, rel)
+	rec.Since(timing.Fetch, start)
 	if err != nil {
 		return "", err
 	}
 	defer cleanup()
-	text, _, err := extract.ExtractText(ctx, ocrClient, local, maxPages, dpi)
+	text, _, err := extract.ExtractText(ctx, ocrClient, local, maxPages, dpi, rec)
 	return text, err
 }
 

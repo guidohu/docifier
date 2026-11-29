@@ -2,7 +2,9 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import PendingCard from '../components/PendingCard.vue'
 import NoFolders from '../components/NoFolders.vue'
+import ArchivePath from '../components/ArchivePath.vue'
 import { settingsState } from '../settingsStore.js'
+import { formatDateTime } from '../time.js'
 import { fetchAccepted, fetchPending, pendingFileUrl, reprocessAllPending, rejectPending, retryPending, undoAccepted } from '../api.js'
 
 const processing = ref([])
@@ -232,7 +234,7 @@ onUnmounted(() => clearTimeout(timer))
     <template v-else>
       <div v-if="processing.length === 0 && pending.length === 0 && errored.length === 0" class="empty card">
         <p>Nothing waiting for review.</p>
-        <p class="hint">Drop a PDF into your upload folder and it'll show up here.</p>
+        <p class="hint">Drop a PDF into one of your input folders and it'll show up here.</p>
       </div>
 
       <template v-if="processing.length">
@@ -300,25 +302,25 @@ onUnmounted(() => clearTimeout(timer))
         <h2>Accepted</h2>
         <p class="rejected-hint">
           Documents docifier has moved into your archive. <strong>Undo</strong> moves one back to your
-          upload folder under the name it arrived with, and puts it back in the queue.
+          input folder under the name it arrived with, and puts it back in the queue.
         </p>
         <p v-if="undoError" class="load-error">{{ undoError }}</p>
         <div class="card accepted-item" v-for="item in accepted.items" :key="item.id">
           <div class="accepted-row">
             <div class="accepted-info">
               <div class="accepted-names">
-                <span class="mono accepted-from" :title="'Name it had in the upload folder'">{{ item.originalName }}</span>
+                <span class="mono accepted-from" :title="'Name it had in the input folder'">{{ item.originalName }}</span>
                 <span class="accepted-arrow" aria-hidden="true">→</span>
-                <span class="mono accepted-to" :title="'Where it is now'">{{ item.destination }}</span>
+                <ArchivePath class="mono accepted-to" :title="'Where it is now'" :path="item.destination" />
               </div>
               <span class="meta">
-                <template v-if="item.docType">{{ item.docType }} · </template>{{ item.acceptedAt }}
+                <template v-if="item.docType">{{ item.docType }} · </template>{{ formatDateTime(item.acceptedAt) }}
               </span>
             </div>
             <button
               class="btn btn-sm"
               :disabled="!!undoing[item.id]"
-              :title="`Move it back to the upload folder as ${item.originalName}`"
+              :title="`Move it back to the input folder as ${item.originalName}`"
               @click="undo(item)"
             >{{ undoing[item.id] ? 'Undoing…' : 'Undo' }}</button>
           </div>
@@ -330,7 +332,7 @@ onUnmounted(() => clearTimeout(timer))
 
       <template v-if="rejected.length">
         <h2>Rejected</h2>
-        <p class="rejected-hint">Kept in your upload folder and left alone until you reprocess them.</p>
+        <p class="rejected-hint">Kept in your input folder and left alone until you reprocess them.</p>
         <div class="card rejected-item" v-for="item in rejected" :key="item.id">
           <div class="rejected-row">
             <div class="rejected-info">

@@ -45,9 +45,13 @@ export function rejectPending(id) {
   return request(`/api/pending/${id}/reject`, { method: 'POST' })
 }
 
-// Documents docifier moved into the archive, newest first.
-export function fetchAccepted(limit = 10) {
-  return request(`/api/accepted?limit=${limit}`)
+// Documents docifier moved into the archive, newest first; q keeps those
+// matching every word of it (name, destination, type, date or summary).
+export function fetchAccepted(limit = 10, { q = '', offset = 0 } = {}) {
+  const qs = new URLSearchParams({ limit: String(limit) })
+  if (q.trim()) qs.set('q', q.trim())
+  if (offset) qs.set('offset', String(offset))
+  return request(`/api/accepted?${qs.toString()}`)
 }
 
 // Moves an accepted document back to the upload folder, under the name it
@@ -92,6 +96,11 @@ export function controlArchiveIndexing(action) {
   return request(`/api/archive/${action}`, { method: 'POST' })
 }
 
+// Deletes the whole index and starts indexing the archive again from scratch.
+export function purgeIndex() {
+  return request('/api/archive/purge', { method: 'POST' })
+}
+
 export function thumbnailUrl(id) {
   return `/thumbnail/${id}`
 }
@@ -107,6 +116,12 @@ export function saveSettings(settings) {
   })
 }
 
+// Gives one of the user's SMB scanner folders a new password and returns
+// its login with the password (shown once).
+export function resetSmbPassword(account) {
+  return request(`/api/smb/${encodeURIComponent(account)}/password`, { method: 'POST' })
+}
+
 export function fetchOllamaModels() {
   return request('/api/ollama/tags')
 }
@@ -118,6 +133,15 @@ export function browse({ kind, path, owncloud }) {
   return request('/api/browse', {
     method: 'POST',
     body: JSON.stringify({ kind, path: path ?? '', owncloud: owncloud ?? {} }),
+  })
+}
+
+// Creates a folder called name inside path, on the server or in ownCloud
+// (like browse), and returns { path } of the new folder.
+export function makeFolder({ kind, path, name, owncloud }) {
+  return request('/api/browse/mkdir', {
+    method: 'POST',
+    body: JSON.stringify({ kind, path: path ?? '', name, owncloud: owncloud ?? {} }),
   })
 }
 
@@ -154,4 +178,14 @@ export function archiveFileUrl(path, { download = false } = {}) {
   const qs = new URLSearchParams({ path })
   if (download) qs.set('download', '1')
   return `/api/archive/file?${qs.toString()}`
+}
+
+// How long processing took, step by step: { index, review }, each with
+// files, totalMs, pages, ocrPages, steps [{ name, ms }] and since.
+export function fetchStats() {
+  return request('/api/stats')
+}
+
+export function clearStats() {
+  return request('/api/stats', { method: 'DELETE' })
 }

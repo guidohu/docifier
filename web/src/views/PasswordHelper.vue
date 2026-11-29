@@ -12,8 +12,16 @@ const busy = ref(false)
 const error = ref('')
 const copied = ref('')
 
+// The same rule the server applies to usernames in the configuration
+// (internal/auth/users.go), so a line copied from here is always accepted.
+const usernameRe = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$/
+
 const mismatch = computed(() => repeat.value !== '' && repeat.value !== password.value)
-const name = computed(() => username.value.trim() || 'alice')
+const name = computed(() => username.value.trim())
+const nameInvalid = computed(() => name.value !== '' && !usernameRe.test(name.value))
+const canSubmit = computed(
+  () => !busy.value && !mismatch.value && password.value !== '' && name.value !== '' && !nameInvalid.value,
+)
 
 // For a configuration file: a JSON entry of the "users" list.
 const fileSnippet = computed(() =>
@@ -26,7 +34,7 @@ const envSnippet = computed(() => `${name.value}:${hash.value}`)
 const composeSnippet = computed(() => `${name.value}:${hash.value.replaceAll('$', '$$$$')}`)
 
 async function submit() {
-  if (mismatch.value || !password.value) return
+  if (!canSubmit.value) return
   busy.value = true
   error.value = ''
   hash.value = ''
@@ -58,8 +66,8 @@ async function copy(key, text) {
   <div class="helper">
     <h1>Password hash</h1>
     <p class="intro">
-      Passwords are never stored — only their hash (argon2id). Enter a password to get the hash for
-      the configuration file.
+      Passwords are never stored — only their hash (argon2id). Enter a username and password to get
+      the complete user entry for the configuration.
     </p>
 
     <p class="warning">
@@ -69,6 +77,23 @@ async function copy(key, text) {
     </p>
 
     <form class="card form" @submit.prevent="submit">
+      <div class="field">
+        <label for="un">Username</label>
+        <input
+          id="un"
+          v-model="username"
+          type="text"
+          placeholder="alice"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          required
+          maxlength="64"
+        />
+        <p v-if="nameInvalid" class="error-text">
+          Use letters, digits and <code>. _ @ -</code>, starting with a letter or digit (max 64 characters).
+        </p>
+      </div>
       <div class="field">
         <label for="pw">Password</label>
         <input id="pw" v-model="password" type="password" autocomplete="new-password" required maxlength="256" />
@@ -80,24 +105,37 @@ async function copy(key, text) {
       </div>
       <p v-if="error" class="error-text">{{ error }}</p>
       <div>
-        <button type="submit" class="btn btn-primary" :disabled="busy || mismatch || !password">
-          {{ busy ? 'Hashing…' : 'Create hash' }}
+        <button type="submit" class="btn btn-primary" :disabled="!canSubmit">
+          {{ busy ? 'Hashing…' : 'Create user entry' }}
         </button>
       </div>
     </form>
 
     <div v-if="hash" class="card result">
-      <div class="field">
-        <label for="un">Username (to fill in the examples below)</label>
-        <input id="un" v-model="username" type="text" placeholder="alice" autocomplete="off" spellcheck="false" />
+      <p v-if="nameInvalid" class="error-text">Fix the username above; the entries below would be refused.</p>
+
+      <div class="snippet">
+        <div class="snippet-head">
+          <strong>Docker Compose / <code>.env</code></strong>
+          <button type="button" class="btn btn-sm" @click="copy('compose', composeSnippet)">{{ copied === 'compose' ? 'Copied' : 'Copy' }}</button>
+        </div>
+        <p class="hint">
+          The entry for <code>DOCIFIER_USERS=</code> in <code>.env</code>, with every <code>$</code> doubled as Compose
+          requires. Separate several users with <code>;</code>.
+        </p>
+        <pre>{{ composeSnippet }}</pre>
       </div>
 
       <div class="snippet">
         <div class="snippet-head">
-          <strong>The hash</strong>
-          <button type="button" class="btn btn-sm" @click="copy('hash', hash)">{{ copied === 'hash' ? 'Copied' : 'Copy' }}</button>
+          <strong>Environment variable</strong>
+          <button type="button" class="btn btn-sm" @click="copy('env', envSnippet)">{{ copied === 'env' ? 'Copied' : 'Copy' }}</button>
         </div>
-        <pre>{{ hash }}</pre>
+        <p class="hint">
+          The same entry for <code>DOCIFIER_USERS</code> outside Compose (single <code>$</code>). Put it in single
+          quotes in a shell.
+        </p>
+        <pre>{{ envSnippet }}</pre>
       </div>
 
       <div class="snippet">
@@ -111,20 +149,10 @@ async function copy(key, text) {
 
       <div class="snippet">
         <div class="snippet-head">
-          <strong>Environment variable</strong>
-          <button type="button" class="btn btn-sm" @click="copy('env', envSnippet)">{{ copied === 'env' ? 'Copied' : 'Copy' }}</button>
+          <strong>The hash only</strong>
+          <button type="button" class="btn btn-sm" @click="copy('hash', hash)">{{ copied === 'hash' ? 'Copied' : 'Copy' }}</button>
         </div>
-        <p class="hint">An entry for <code>DOCIFIER_USERS</code>; separate several users with <code>;</code>. Put it in quotes in a shell.</p>
-        <pre>{{ envSnippet }}</pre>
-      </div>
-
-      <div class="snippet">
-        <div class="snippet-head">
-          <strong>Docker Compose</strong>
-          <button type="button" class="btn btn-sm" @click="copy('compose', composeSnippet)">{{ copied === 'compose' ? 'Copied' : 'Copy' }}</button>
-        </div>
-        <p class="hint">The same, with every <code>$</code> doubled, as Compose and <code>.env</code> files require.</p>
-        <pre>{{ composeSnippet }}</pre>
+        <pre>{{ hash }}</pre>
       </div>
     </div>
 

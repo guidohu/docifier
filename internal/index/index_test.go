@@ -6,7 +6,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/net/webdav"
 
@@ -75,7 +78,7 @@ func TestSyncEmbedsContentFromOCRForScannedFiles(t *testing.T) {
 	writePDF(t, archiveRoot, "scan.pdf", pdfWithoutEmbeddedText)
 
 	ocrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"text":"recognized content"}`))
+		w.Write([]byte(`{"texts":["recognized content"]}`))
 	}))
 	defer ocrSrv.Close()
 	embedSrv := embeddingServer(t)
@@ -108,6 +111,23 @@ func TestSyncEmbedsContentFromOCRForScannedFiles(t *testing.T) {
 	if all[0].ContentText != "recognized content" {
 		t.Errorf("expected content text from OCR, got %q", all[0].ContentText)
 	}
+
+	// How long each step took is kept for the file.
+	stats, err := db.ProcessingInDir(alice, store.StatsIndex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := stats["scan.pdf"]
+	if !ok || st.Pages != 1 || st.OCRPages != 1 {
+		t.Fatalf("statistics: %+v", stats)
+	}
+	var names []string
+	for _, step := range st.Steps {
+		names = append(names, step.Name)
+	}
+	if got := strings.Join(names, ","); got != "fetch,render,ocr,embed,save" {
+		t.Errorf("steps = %s", got)
+	}
 }
 
 func TestSyncFallsBackToPathEmbeddingWhenExtractionFails(t *testing.T) {
@@ -115,7 +135,7 @@ func TestSyncFallsBackToPathEmbeddingWhenExtractionFails(t *testing.T) {
 	writePDF(t, archiveRoot, "not-a-real.pdf", "not a pdf at all")
 
 	ocrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"text":"should not be reached"}`))
+		w.Write([]byte(`{"texts":["should not be reached"]}`))
 	}))
 	defer ocrSrv.Close()
 	embedSrv := embeddingServer(t)
@@ -151,7 +171,7 @@ func TestSyncSkipsEntriesAlreadyHavingContentEmbedding(t *testing.T) {
 	ocrCalled := false
 	ocrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ocrCalled = true
-		w.Write([]byte(`{"text":"recognized content"}`))
+		w.Write([]byte(`{"texts":["recognized content"]}`))
 	}))
 	defer ocrSrv.Close()
 	embedSrv := embeddingServer(t)
@@ -187,7 +207,7 @@ func TestSyncUpgradesExistingPathOnlyEntryToContent(t *testing.T) {
 	writePDF(t, archiveRoot, "scan.pdf", pdfWithoutEmbeddedText)
 
 	ocrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"text":"recognized content"}`))
+		w.Write([]byte(`{"texts":["recognized content"]}`))
 	}))
 	defer ocrSrv.Close()
 	embedSrv := embeddingServer(t)
@@ -239,7 +259,7 @@ func TestSyncIndexesAnOwnCloudArchive(t *testing.T) {
 	}
 
 	ocrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"text":"bank statement"}`))
+		w.Write([]byte(`{"texts":["bank statement"]}`))
 	}))
 	defer ocrSrv.Close()
 	embedSrv := embeddingServer(t)
@@ -265,7 +285,7 @@ func TestSyncIndexesAnOwnCloudArchive(t *testing.T) {
 func TestSyncCatalogsEachUsersArchiveSeparately(t *testing.T) {
 	embedSrv := embeddingServer(t)
 	defer embedSrv.Close()
-	ocrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"text":""}`)) }))
+	ocrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"texts":[""]}`)) }))
 	defer ocrSrv.Close()
 	db, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -285,5 +305,83 @@ func TestSyncCatalogsEachUsersArchiveSeparately(t *testing.T) {
 	b, _ := db.AllCatalogEntries("bob")
 	if len(a) != 1 || a[0].Path != "alice.pdf" || len(b) != 1 || b[0].Path != "bob.pdf" {
 		t.Errorf("alice: %+v, bob: %+v", a, b)
+	}
+}
+
+func relsOf(files []scannedFile) []string {
+	out := make([]string, len(files))
+	for i, f := range files {
+		out[i] = f.rel
+	}
+	return out
+}
+
+func TestBreadthFirstTakesOneDocumentPerFolderPerRound(t *testing.T) {
+	day := func(d int) time.Time { return time.Date(2026, 1, d, 0, 0, 0, 0, time.UTC) }
+	files := []scannedFile{
+		{"a/1.pdf", day(1)}, {"a/2.pdf", day(3)}, {"a/3.pdf", day(2)},
+		{"b/1.pdf", day(1)},
+		{"c/1.pdf", day(5)}, {"c/2.pdf", day(4)},
+	}
+
+	got := relsOf(breadthFirst(files, nil))
+	// Round by round, folders in walk order; newest first within a folder.
+	want := []string{"a/2.pdf", "b/1.pdf", "c/1.pdf", "a/3.pdf", "c/2.pdf", "a/1.pdf"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("order = %v, want %v", got, want)
+	}
+}
+
+func TestBreadthFirstPutsAlreadyCoveredFoldersLast(t *testing.T) {
+	files := []scannedFile{{rel: "a/1.pdf"}, {rel: "a/2.pdf"}, {rel: "b/1.pdf"}, {rel: "c/1.pdf"}}
+
+	// a already has one indexed document, so its first missing one waits
+	// until the uncovered folders got theirs.
+	got := relsOf(breadthFirst(files, map[string]int{"a": 1}))
+	want := []string{"b/1.pdf", "c/1.pdf", "a/1.pdf", "a/2.pdf"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("order = %v, want %v", got, want)
+	}
+}
+
+func TestRunIndexesBreadthFirstAcrossFolders(t *testing.T) {
+	archiveRoot := t.TempDir()
+	for _, dir := range []string{"Bank", "Health", "Tax"} {
+		if err := os.MkdirAll(filepath.Join(archiveRoot, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePDF(t, archiveRoot, "Bank/b1.pdf", pdfWithoutEmbeddedText)
+	writePDF(t, archiveRoot, "Bank/b2.pdf", pdfWithoutEmbeddedText)
+	writePDF(t, archiveRoot, "Bank/b3.pdf", pdfWithoutEmbeddedText)
+	writePDF(t, archiveRoot, "Health/h1.pdf", pdfWithoutEmbeddedText)
+	writePDF(t, archiveRoot, "Tax/t1.pdf", pdfWithoutEmbeddedText)
+	writePDF(t, archiveRoot, "Tax/t2.pdf", pdfWithoutEmbeddedText)
+	// Same timestamps everywhere, so within a folder walk (name) order holds.
+	stamp := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	filepath.Walk(archiveRoot, func(p string, _ os.FileInfo, _ error) error { return os.Chtimes(p, stamp, stamp) })
+
+	ocrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"texts":["recognized content"]}`))
+	}))
+	defer ocrSrv.Close()
+	embedSrv := embeddingServer(t)
+	defer embedSrv.Close()
+	db, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var started []string
+	_, err = Run(context.Background(), db, alice, ollama.New(embedSrv.URL), ocr.New(ocrSrv.URL), "embed-model", 0, 100, localFS(t, archiveRoot), Hooks{
+		Started: func(rel string) { started = append(started, rel) },
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	want := []string{"Bank/b1.pdf", "Health/h1.pdf", "Tax/t1.pdf", "Bank/b2.pdf", "Tax/t2.pdf", "Bank/b3.pdf"}
+	if !reflect.DeepEqual(started, want) {
+		t.Errorf("indexing order = %v, want %v", started, want)
 	}
 }

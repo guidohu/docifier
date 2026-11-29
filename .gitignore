@@ -8,6 +8,12 @@
 /docifier.json
 /dist/
 .env
+# Everything docker compose stores (database, users' folders, SMB folders,
+# models), see STORAGE_DIR in docker-compose.yml.
+/_tmp/
+# Older layouts kept these at the top level.
+/data/
+/smb/
 
 # Frontend build tooling; internal/webui/dist (the built output) IS
 # committed on purpose so `go build` works without Node installed.

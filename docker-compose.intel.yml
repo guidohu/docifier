@@ -1,0 +1,45 @@
+# Optional add-on for Linux hosts with an Intel GPU: Arc graphics cards, or
+# the integrated Arc graphics of Core Ultra CPUs (e.g. Core Ultra 7 255H).
+# Runs the OCR engine (Surya, on PyTorch's XPU build) and Ollama (Vulkan) on
+# the GPU instead of the CPU. Use it together with docker-compose.yml:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.intel.yml up -d --build
+#
+# or once in .env:  COMPOSE_FILE=docker-compose.yml:docker-compose.intel.yml
+#
+# Requirements on the host (Ubuntu 24.04 or newer works out of the box):
+#   - the kernel's GPU driver (i915 or xe), so /dev/dri/renderD* exists;
+#     check with `ls /dev/dri`
+#   - nothing else: the user-space drivers are inside the images
+#
+# If the GPU can't be used after all, the OCR service says so in its log
+# (`docker compose logs ocr`) and runs on the CPU; GET :8000/health in the
+# container reports the device in use. Ollama likewise falls back to the
+# CPU; `docker compose logs ollama` shows which device it picked.
+
+services:
+  ocr:
+    image: docifier-ocr:xpu
+    build:
+      args:
+        TORCH_VARIANT: xpu
+    devices:
+      - /dev/dri:/dev/dri
+    environment:
+      # auto would pick the GPU too; xpu makes the log say so when it can't.
+      - OCR_DEVICE=${OCR_DEVICE:-xpu}
+      # Keep the GPU kernels PyTorch compiles on first use (in the
+      # ocr-models folder), so later starts and first pages are faster.
+      - SYCL_CACHE_PERSISTENT=1
+    # A hard limit instead, enforced by Docker: list the CPUs the container
+    # may use at all. On hybrid Intel CPUs the performance cores are printed
+    # by `cat /sys/devices/cpu_core/cpus` on the host (e.g. 0-5).
+    # cpuset: "0-5"
+
+  ollama:
+    # A tag of its own, so the official ollama/ollama image used by
+    # ollama-pull isn't replaced by this build.
+    image: docifier-ollama:intel
+    build: ./ollamaservice
+    devices:
+      - /dev/dri:/dev/dri

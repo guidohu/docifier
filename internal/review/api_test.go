@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -20,6 +21,7 @@ import (
 	"docifier/internal/auth"
 	"docifier/internal/secret"
 	"docifier/internal/store"
+	"docifier/internal/timing"
 )
 
 const alice, bob = "alice", "bob"
@@ -52,7 +54,7 @@ type env struct {
 	archiveDir string // alice's
 }
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T, mutate ...func(db *store.DB, o *app.Options)) *env {
 	t.Helper()
 	db, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -61,10 +63,14 @@ func newEnv(t *testing.T) *env {
 	t.Cleanup(func() { db.Close() })
 
 	box, _ := secret.FromPassphrase("test")
-	a, err := app.New(db, app.Options{
+	opts := app.Options{
 		Models: app.Models{OllamaHost: "http://127.0.0.1:1", OCRHost: "http://127.0.0.1:1", VisionModel: "vision-model", EmbedModel: "embed-model"},
 		Box:    box,
-	})
+	}
+	for _, m := range mutate {
+		m(db, &opts)
+	}
+	a, err := app.New(db, opts)
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
 	}
@@ -154,9 +160,9 @@ func TestTheAPIRequiresALogin(t *testing.T) {
 	for _, tc := range [][2]string{
 		{"GET", "/api/pending"}, {"POST", "/api/pending/1/accept"}, {"POST", "/api/pending/1/reject"},
 		{"POST", "/api/pending/reprocess-all"}, {"GET", "/api/pending/1/file"}, {"GET", "/thumbnail/1"},
-		{"GET", "/api/archive/status"}, {"POST", "/api/archive/sync"}, {"GET", "/api/archive/browse"},
+		{"GET", "/api/archive/status"}, {"POST", "/api/archive/sync"}, {"POST", "/api/archive/purge"}, {"GET", "/api/archive/browse"},
 		{"GET", "/api/archive/file?path=x.pdf"}, {"GET", "/api/settings"}, {"PUT", "/api/settings"},
-		{"GET", "/api/ollama/tags"}, {"POST", "/api/browse"}, {"GET", "/api/me"},
+		{"GET", "/api/ollama/tags"}, {"POST", "/api/browse"}, {"POST", "/api/browse/mkdir"}, {"GET", "/api/me"},
 	} {
 		if rec := anon.do(tc[0], tc[1], nil); rec.Code != http.StatusUnauthorized {
 			t.Errorf("%s %s without a login: status %d, want 401", tc[0], tc[1], rec.Code)
@@ -857,6 +863,46 @@ func TestArchiveCountsAreThePersonsOwn(t *testing.T) {
 	}
 }
 
+func TestPurgeEmptiesOnlyTheCallersIndexAndReindexes(t *testing.T) {
+	e := newEnv(t)
+	u := e.srv.App.User(alice)
+	waitIdle := func() {
+		for i := 0; i < 300 && u.Tracker.Snapshot().Running; i++ {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitIdle()
+	e.srv.App.DB.InsertCatalogEntry(alice, store.CatalogEntry{Path: "a.pdf", Dir: ".", Filename: "a.pdf", ContentText: "text", EmbeddingSource: "content"})
+	e.srv.App.DB.InsertCatalogEntry(bob, store.CatalogEntry{Path: "b.pdf", Dir: ".", Filename: "b.pdf", EmbeddingSource: "path"})
+
+	var before archiveStatusDTO
+	json.Unmarshal(e.as(alice).get("/api/archive/status").Body.Bytes(), &before)
+	if before.CatalogCount != 1 || before.CatalogBytes == 0 {
+		t.Fatalf("before purge: %+v", before)
+	}
+
+	rec := e.as(alice).do("POST", "/api/archive/purge", nil)
+	if rec.Code != 200 {
+		t.Fatalf("purge = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	waitIdle()
+	if !u.Tracker.Snapshot().HasRunOnce {
+		t.Error("purging did not start indexing again")
+	}
+	var after archiveStatusDTO
+	json.Unmarshal(e.as(alice).get("/api/archive/status").Body.Bytes(), &after)
+	if after.CatalogCount != 0 || after.CatalogBytes != 0 {
+		t.Errorf("after purge (empty archive re-indexed): %+v", after)
+	}
+	if n, _ := e.srv.App.DB.CatalogCount(bob); n != 1 {
+		t.Errorf("bob's index has %d entries, want 1", n)
+	}
+	// Without an archive there is nothing to re-index, but purging still works.
+	if rec := e.as(bob).do("POST", "/api/archive/purge", nil); rec.Code != 200 {
+		t.Errorf("purge without archive = %d", rec.Code)
+	}
+}
+
 func TestHandleAPIArchiveBrowseAndFile(t *testing.T) {
 	e := newEnv(t)
 	os.MkdirAll(filepath.Join(e.archiveDir, "Finance", "2025"), 0o755)
@@ -896,6 +942,136 @@ func TestHandleAPIArchiveBrowseAndFile(t *testing.T) {
 	}
 	if rec := c.get("/api/archive/file"); rec.Code != 400 {
 		t.Errorf("no path: %d", rec.Code)
+	}
+}
+
+func TestArchiveBrowseShowsWhatIsIndexed(t *testing.T) {
+	e := newEnv(t)
+	c := e.as(alice)
+	u := e.srv.App.User(alice)
+	for i := 0; i < 300 && u.Tracker.Snapshot().Running; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, p := range []string{"All/a.pdf", "All/b.pdf", "Some/a.pdf", "Some/deep/b.pdf", "None/a.pdf", "top.pdf", "name.pdf"} {
+		os.MkdirAll(filepath.Join(e.archiveDir, filepath.Dir(p)), 0o755)
+		os.WriteFile(filepath.Join(e.archiveDir, p), []byte("x"), 0o644)
+	}
+	os.MkdirAll(filepath.Join(e.archiveDir, "Empty"), 0o755)
+	db := e.srv.App.DB
+	for _, p := range []string{"All/a.pdf", "All/b.pdf", "Some/deep/b.pdf"} {
+		db.InsertCatalogEntry(alice, store.CatalogEntry{Path: p, Dir: filepath.Dir(p), Filename: filepath.Base(p), EmbeddingSource: "content"})
+	}
+	db.InsertCatalogEntry(alice, store.CatalogEntry{Path: "name.pdf", Dir: ".", Filename: "name.pdf", EmbeddingSource: "path"})
+
+	var got archiveBrowseResponse
+	json.Unmarshal(c.get("/api/archive/browse").Body.Bytes(), &got)
+	byName := map[string]archiveEntryDTO{}
+	for _, en := range got.Entries {
+		byName[en.Name] = en
+	}
+	for name, want := range map[string]string{"All": "indexed", "Some": "partial", "None": "none", "Empty": "", "top.pdf": "none", "name.pdf": "indexed"} {
+		if byName[name].Index != want {
+			t.Errorf("%s: index %q, want %q", name, byName[name].Index, want)
+		}
+	}
+	if s := byName["Some"]; s.IndexedFiles != 1 || s.TotalFiles != 2 {
+		t.Errorf("Some: %d of %d", s.IndexedFiles, s.TotalFiles)
+	}
+	if !byName["name.pdf"].NameOnly || byName["top.pdf"].NameOnly {
+		t.Error("name-only flag is wrong")
+	}
+	// The review cards skip all of this.
+	var bare archiveBrowseResponse
+	json.Unmarshal(c.get("/api/archive/browse?stats=0").Body.Bytes(), &bare)
+	for _, en := range bare.Entries {
+		if en.Index != "" {
+			t.Errorf("%s has an index state without stats", en.Name)
+		}
+	}
+}
+
+func TestArchiveBrowseAndStatsShowHowLongProcessingTook(t *testing.T) {
+	e := newEnv(t)
+	c := e.as(alice)
+	u := e.srv.App.User(alice)
+	for i := 0; i < 300 && u.Tracker.Snapshot().Running; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, p := range []string{"timed.pdf", "untimed.pdf"} {
+		os.WriteFile(filepath.Join(e.archiveDir, p), []byte("x"), 0o644)
+	}
+	db := e.srv.App.DB
+	rec := timing.New()
+	rec.Add(timing.OCR, 3*time.Second)
+	rec.Add(timing.Embed, time.Second)
+	rec.Pages, rec.OCRPages = 2, 2
+	db.RecordProcessing(alice, store.StatsIndex, "timed.pdf", rec)
+	review := timing.New()
+	review.Add(timing.Analyze, 5*time.Second)
+	db.RecordProcessing(alice, store.StatsReview, "scan.pdf", review)
+	// Another user's statistics are not alice's.
+	db.RecordProcessing(bob, store.StatsIndex, "timed.pdf", rec)
+
+	var got archiveBrowseResponse
+	json.Unmarshal(c.get("/api/archive/browse").Body.Bytes(), &got)
+	byName := map[string]archiveEntryDTO{}
+	for _, en := range got.Entries {
+		byName[en.Name] = en
+	}
+	if st := byName["timed.pdf"].Stats; st == nil || st.Pages != 2 || len(st.Steps) != 2 || st.Steps[0].MS != 3000 {
+		t.Errorf("timed.pdf: stats %+v", st)
+	}
+	if byName["untimed.pdf"].Stats != nil {
+		t.Error("untimed.pdf has statistics")
+	}
+
+	var stats statsResponse
+	json.Unmarshal(c.get("/api/stats").Body.Bytes(), &stats)
+	if stats.Index.Files != 1 || stats.Index.Steps[0].Name != timing.OCR || stats.Review.Files != 1 || stats.Review.Steps[0].MS != 5000 {
+		t.Errorf("stats: %+v", stats)
+	}
+
+	if rec := c.do("DELETE", "/api/stats", nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("clear: %d", rec.Code)
+	}
+	json.Unmarshal(c.get("/api/stats").Body.Bytes(), &stats)
+	if stats.Index.Files != 0 || stats.Review.Files != 0 {
+		t.Errorf("after clearing: %+v", stats)
+	}
+	if tot, _ := db.ProcessingTotalsOf(bob, store.StatsIndex); tot.Files != 1 {
+		t.Error("clearing alice's statistics cleared bob's")
+	}
+}
+
+func TestBeingIndexedIn(t *testing.T) {
+	for _, c := range []struct {
+		dir, current string
+		want         bool
+	}{
+		{"A", "A/x.pdf", true},
+		{"A", "A/B/C/x.pdf", true},
+		{"A/B", "A/B/x.pdf", true},
+		{"A/B", "A/x.pdf", false},
+		{"A", "AB/x.pdf", false},
+		{"A", "A", false},
+		{"A", "", false},
+	} {
+		if got := beingIndexedIn(c.dir, c.current); got != c.want {
+			t.Errorf("beingIndexedIn(%q, %q) = %v, want %v", c.dir, c.current, got, c.want)
+		}
+	}
+}
+
+func TestFolderIndexCountsFromAListing(t *testing.T) {
+	listed := []string{"top.pdf", "A/x.pdf", "A/y.pdf", "A/B/z.pdf", "C/w.pdf"}
+	sources := map[string]string{"A/x.pdf": "content", "A/B/z.pdf": "path"}
+	total, indexed := folderIndexCounts(listed, "", sources)
+	if total["A"] != 3 || indexed["A"] != 2 || total["C"] != 1 || indexed["C"] != 0 || len(total) != 2 {
+		t.Errorf("root: total %v, indexed %v", total, indexed)
+	}
+	total, indexed = folderIndexCounts(listed, "A", sources)
+	if total["B"] != 1 || indexed["B"] != 1 || len(total) != 1 {
+		t.Errorf("A: total %v, indexed %v", total, indexed)
 	}
 }
 
@@ -1103,6 +1279,24 @@ func TestHandleAPIBrowseOwnCloud(t *testing.T) {
 	}
 }
 
+func TestHandleAPIMakeFolder(t *testing.T) {
+	e := newEnv(t)
+	root := t.TempDir()
+	rec := e.as(alice).do("POST", "/api/browse/mkdir", makeFolderRequest{browseRequest: browseRequest{Kind: "local", Path: root}, Name: "Scans"})
+	if rec.Code != 200 {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var res struct{ Path string }
+	json.Unmarshal(rec.Body.Bytes(), &res)
+	if fi, err := os.Stat(res.Path); err != nil || !fi.IsDir() || filepath.Base(res.Path) != "Scans" {
+		t.Errorf("path %q: %v", res.Path, err)
+	}
+	rec = e.as(alice).do("POST", "/api/browse/mkdir", makeFolderRequest{browseRequest: browseRequest{Kind: "local", Path: root}, Name: "Scans"})
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("existing name: status %d, want 400", rec.Code)
+	}
+}
+
 func TestSettingsShowTheUsersOwnRoot(t *testing.T) {
 	e := newEnv(t)
 	base, _ := filepath.EvalSymlinks(t.TempDir())
@@ -1149,6 +1343,27 @@ func (c *client) accepted(query string) acceptedResponse {
 		c.e.t.Fatal(err)
 	}
 	return got
+}
+
+func TestAcceptedDocumentsCanBeSearched(t *testing.T) {
+	e := newEnv(t)
+	c := e.as(alice)
+	a := e.scan("Scan_1.pdf", store.PendingItem{DocType: "invoice", DocDate: "2026-03-01", Confidence: 0.35})
+	b := e.scan("Scan_2.pdf", store.PendingItem{DocType: "letter"})
+	e.accept(c, a, "Finance", "Acme.pdf")
+	e.accept(c, b, "Letters", "Bank.pdf")
+
+	got := c.accepted("?q=" + url.QueryEscape("finance acme"))
+	if got.Total != 1 || len(got.Items) != 1 || got.Items[0].Destination != "Finance/Acme.pdf" ||
+		got.Items[0].Confidence != 0.35 || got.Items[0].DocDate != "2026-03-01" {
+		t.Errorf("search = %+v", got)
+	}
+	if got := c.accepted(""); got.Total != 2 {
+		t.Errorf("without a search: %+v", got)
+	}
+	if got := e.as(bob).accepted("?q=finance"); got.Total != 0 {
+		t.Errorf("bob found alice's documents: %+v", got)
+	}
 }
 
 func TestUndoMovesTheFileBackWithItsOriginalNameAndRestoresTheQueue(t *testing.T) {
@@ -1627,7 +1842,7 @@ func TestWarningsFollowWhatIsMissing(t *testing.T) {
 		json.Unmarshal(b.get("/api/settings").Body.Bytes(), &s)
 		return s
 	}
-	if w := get().Warning; !strings.Contains(w, "No upload or archive folders") {
+	if w := get().Warning; !strings.Contains(w, "No input or archive folders") {
 		t.Errorf("a new user: %q", w)
 	}
 	putFolders(t, b, []folderDTO{local(t.TempDir(), "")}, nil)
@@ -1635,7 +1850,7 @@ func TestWarningsFollowWhatIsMissing(t *testing.T) {
 		t.Errorf("uploads only: %q", w)
 	}
 	putFolders(t, b, nil, []folderDTO{local(t.TempDir(), "")})
-	if w := get().Warning; !strings.Contains(w, "No upload folder") {
+	if w := get().Warning; !strings.Contains(w, "No input folder") {
 		t.Errorf("archive only: %q", w)
 	}
 	putFolders(t, b, []folderDTO{local(t.TempDir(), "")}, []folderDTO{local(t.TempDir(), "")})

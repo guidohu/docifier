@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 const alice = "alice"
@@ -896,7 +897,7 @@ func TestAcceptedItemsListNewestFirstAndPaginate(t *testing.T) {
 	db.MarkAccepted("bob", otherID, "Bob/a.pdf", 0)
 	db.InsertPending(alice, PendingItem{SourcePath: "waiting.pdf"})
 
-	items, total, err := db.AcceptedItems(alice, 10, 0)
+	items, total, err := db.AcceptedItems(alice, "", 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -910,12 +911,49 @@ func TestAcceptedItemsListNewestFirstAndPaginate(t *testing.T) {
 		t.Errorf("unexpected item: %+v", it)
 	}
 
-	page, total, _ := db.AcceptedItems(alice, 2, 2)
+	page, total, _ := db.AcceptedItems(alice, "", 2, 2)
 	if total != 3 || len(page) != 1 || page[0].ID != ids[0] {
 		t.Errorf("second page: total %d, %+v", total, page)
 	}
-	if other, total, _ := db.AcceptedItems("bob", 10, 0); total != 1 || len(other) != 1 || other[0].AcceptedPath != "Bob/a.pdf" {
+	if other, total, _ := db.AcceptedItems("bob", "", 10, 0); total != 1 || len(other) != 1 || other[0].AcceptedPath != "Bob/a.pdf" {
 		t.Errorf("bob's list: %d %+v", total, other)
+	}
+}
+
+func TestAcceptedItemsCanBeSearched(t *testing.T) {
+	db := openTestDB(t)
+	for _, it := range []struct{ src, dest, docType, date, summary string }{
+		{"Scan_1.pdf", "Finance/Invoices/2026_Acme.pdf", "invoice", "2026-03-01", "Acme hosting March"},
+		{"Scan_2.pdf", "Health/2026_Dr_Meier.pdf", "medical", "2026-02-11", "Check-up bill"},
+		{"Scan_3.pdf", "Finance/Tax/100%_done.pdf", "tax", "", ""},
+	} {
+		id, _ := db.InsertPending(alice, PendingItem{SourcePath: it.src, DocType: it.docType, DocDate: it.date, Summary: it.summary, Confidence: 0.4})
+		db.MarkAccepted(alice, id, it.dest, 0)
+	}
+	cases := map[string][]string{
+		"finance":      {"Finance/Tax/100%_done.pdf", "Finance/Invoices/2026_Acme.pdf"}, // folder, any case
+		"acme march":   {"Finance/Invoices/2026_Acme.pdf"},                              // every word, across fields
+		"medical":      {"Health/2026_Dr_Meier.pdf"},                                    // type
+		"2026-02":      {"Health/2026_Dr_Meier.pdf"},                                    // date
+		"scan_2":       {"Health/2026_Dr_Meier.pdf"},                                    // original name; _ is literal
+		"100%":         {"Finance/Tax/100%_done.pdf"},                                   // % is literal
+		"acme medical": nil,
+	}
+	for q, want := range cases {
+		items, total, err := db.AcceptedItems(alice, q, 10, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, it := range items {
+			got = append(got, it.AcceptedPath)
+		}
+		if total != len(want) || !reflect.DeepEqual(got, want) {
+			t.Errorf("%q: total %d, got %v, want %v", q, total, got, want)
+		}
+	}
+	if items, _, _ := db.AcceptedItems(alice, "acme", 10, 0); items[0].Confidence != 0.4 || items[0].DocDate != "2026-03-01" {
+		t.Errorf("item = %+v", items[0])
 	}
 }
 
@@ -958,7 +996,7 @@ func TestUndoAcceptedRestoresTheQueueAndForgetsTheDecision(t *testing.T) {
 	if len(corrs) != 1 || corrs[0].FinalFilename != "x.pdf" {
 		t.Errorf("only this decision's correction should go (kept id %d): %+v", otherCorr, corrs)
 	}
-	if _, total, _ := db.AcceptedItems(alice, 10, 0); total != 0 {
+	if _, total, _ := db.AcceptedItems(alice, "", 10, 0); total != 0 {
 		t.Error("it must no longer be listed as accepted")
 	}
 
@@ -1121,7 +1159,7 @@ func TestRemapPendingDropsItemsOfRemovedUploadFoldersAndClearsStaleDestinations(
 	if it, _ := db.PendingByID(alice, acc); it.AcceptedPath != "" {
 		t.Errorf("a destination in a removed archive can no longer be undone: %+v", it)
 	}
-	if _, total, _ := db.AcceptedItems(alice, 10, 0); total != 0 {
+	if _, total, _ := db.AcceptedItems(alice, "", 10, 0); total != 0 {
 		t.Error("it must not be listed for undo")
 	}
 }
@@ -1168,5 +1206,81 @@ func TestRemapCorrectionsKeepsExamplesInTheNewNames(t *testing.T) {
 	}
 	if other, _ := db.AllCorrections("bob"); len(other) != 1 || other[0].FinalDir != "Finance" {
 		t.Errorf("bob's corrections must be untouched: %+v", other)
+	}
+}
+
+func TestCatalogSizeCountsTheUsersEntriesInBytes(t *testing.T) {
+	db := openTestDB(t)
+	if n, err := db.CatalogSize(alice); err != nil || n != 0 {
+		t.Fatalf("empty catalog: got (%d, %v), want 0", n, err)
+	}
+	// "ä" is two bytes in UTF-8; the embedding is 8 bytes.
+	if err := db.InsertCatalogEntry(alice, CatalogEntry{
+		Path: "F/ä.pdf", Dir: "F", Filename: "ä.pdf", ContentText: "hi",
+		Embedding: []byte{1, 2, 3, 4, 5, 6, 7, 8}, EmbeddingSource: "content",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const bob = "bob"
+	db.InsertCatalogEntry(bob, CatalogEntry{Path: "x.pdf", Dir: ".", Filename: "x.pdf", ContentText: "lots of text", EmbeddingSource: "content"})
+
+	want := int64(len("F/ä.pdf") + len("F") + len("ä.pdf") + len("hi") + 8 + len("content"))
+	if n, err := db.CatalogSize(alice); err != nil || n != want {
+		t.Errorf("alice: got (%d, %v), want %d", n, err, want)
+	}
+	if err := db.ClearCatalog(alice); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := db.CatalogSize(alice); n != 0 {
+		t.Errorf("after clear: %d, want 0", n)
+	}
+	if n, _ := db.CatalogSize(bob); n == 0 {
+		t.Error("bob's index was purged with alice's")
+	}
+}
+
+func TestIndexStopIsRememberedPerUserUntilCleared(t *testing.T) {
+	db := openTestDB(t)
+	if st, err := db.IndexStopped(alice); err != nil || st.Stopped {
+		t.Fatalf("new user: got (%+v, %v)", st, err)
+	}
+	if err := db.SetIndexStopped(alice, true); err != nil {
+		t.Fatal(err)
+	}
+	st, err := db.IndexStopped(alice)
+	if err != nil || !st.Stopped || !st.Full || time.Since(st.At) > time.Minute {
+		t.Errorf("after stop: got (%+v, %v)", st, err)
+	}
+	if st, _ := db.IndexStopped("bob"); st.Stopped {
+		t.Error("bob's indexing is not stopped")
+	}
+	db.SetIndexStopped(alice, false) // stopping again replaces the mode
+	if st, _ := db.IndexStopped(alice); !st.Stopped || st.Full {
+		t.Errorf("after second stop: %+v", st)
+	}
+	if err := db.ClearIndexStopped(alice); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := db.IndexStopped(alice); st.Stopped {
+		t.Error("still stopped after clearing")
+	}
+}
+
+func TestIndexPauseIsRememberedAndReplacedByAStop(t *testing.T) {
+	db := openTestDB(t)
+	if err := db.SetIndexPaused(alice, true); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := db.IndexStopped(alice); err != nil || !st.Paused || st.Stopped || !st.Full {
+		t.Errorf("after pause: got (%+v, %v)", st, err)
+	}
+	db.SetIndexStopped(alice, false) // stopping a paused run
+	if st, _ := db.IndexStopped(alice); !st.Stopped || st.Paused || st.Full {
+		t.Errorf("after stop: %+v", st)
+	}
+	db.SetIndexPaused(alice, false)
+	db.ClearIndexStopped(alice)
+	if st, _ := db.IndexStopped(alice); st.Paused || st.Stopped {
+		t.Errorf("after clearing: %+v", st)
 	}
 }

@@ -8,7 +8,8 @@ import { fetchSettings } from './api.js'
 const empty = () => ({
   loaded: false,
   configured: false,
-  // The user's folders, in order: [{ kind: 'local' | 'owncloud', path, name }].
+  // The user's folders, in order: [{ kind: 'local' | 'owncloud' | 'smb', path, name, smb? }].
+  // For an SMB folder, path is its login and smb says how a scanner reaches it.
   uploads: [],
   archives: [],
   owncloud: { url: '', username: '', passwordSet: false },
@@ -17,6 +18,8 @@ const empty = () => ({
   warning: '',
   localRoot: '',
   models: { ollamaHost: '', ocrHost: '', visionModel: '', embedModel: '' },
+  // Whether upload folders can be SMB scanner folders on this server.
+  smbEnabled: false,
   error: '',
 })
 

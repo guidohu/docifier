@@ -1,8 +1,9 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { controlArchiveIndexing, fetchArchiveStatus, indexArchive, scanArchive } from '../api.js'
 import ArchiveBrowser from '../components/ArchiveBrowser.vue'
 import NoFolders from '../components/NoFolders.vue'
+import RecentActivity from '../components/RecentActivity.vue'
 import { settingsState } from '../settingsStore.js'
 
 const status = ref(null)
@@ -10,6 +11,34 @@ const loading = ref(true)
 const error = ref('')
 const confirmFull = ref(false)
 let timer = null
+const browser = ref(null)
+const browserSection = ref(null)
+
+// Shows a recently filed document in the archive browser (and opens it).
+async function reveal({ path, preview }) {
+  browserSection.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  await nextTick()
+  browser.value?.reveal(path, { preview })
+}
+
+// Keeps the browser's index dots current while documents get indexed,
+// without moving the user away from where they are: at most every few
+// seconds while it runs, and once more when a run or a scan is over.
+let lastBrowserRefresh = 0
+function refreshBrowserIfIndexChanged(before, now) {
+  if (!before || !now) return
+  const finished = (before.running && !now.running) || (before.scanning && !now.scanning)
+  const changed = before.catalogCount !== now.catalogCount || before.done !== now.done
+  if (!finished && !(changed && Date.now() - lastBrowserRefresh > 3000)) return
+  lastBrowserRefresh = Date.now()
+  browser.value?.refresh()
+}
+
+// A document was sent back out of the archive.
+function archiveChanged() {
+  browser.value?.refresh()
+  load()
+}
 
 const percent = computed(() => {
   if (!status.value || !status.value.total) return 0
@@ -18,9 +47,11 @@ const percent = computed(() => {
 
 async function load() {
   try {
+    const before = status.value
     status.value = await fetchArchiveStatus()
     error.value = ''
     syncPolling()
+    refreshBrowserIfIndexChanged(before, status.value)
   } catch (e) {
     error.value = e.message || 'Failed to load archive status.'
   } finally {
@@ -54,6 +85,9 @@ const indexMissing = () => act(() => indexArchive('missing'), 'Failed to start i
 const pause = () => act(() => controlArchiveIndexing('pause'), 'Failed to pause.')
 const resume = () => act(() => controlArchiveIndexing('resume'), 'Failed to resume.')
 const stop = () => act(() => controlArchiveIndexing('stop'), 'Failed to stop.')
+// Starts the stopped indexing again, as it was: a full re-index starts over.
+const restart = () =>
+  act(() => indexArchive(status.value?.stoppedFull ? 'full' : 'missing'), 'Failed to restart indexing.')
 function fullReindex() {
   confirmFull.value = false
   return act(() => indexArchive('full'), 'Failed to start the re-index.')
@@ -79,7 +113,7 @@ onUnmounted(() => timer && clearInterval(timer))
     <template v-else>
     <p class="subtitle">
       This is the index the app suggests destinations from — built from the files already
-      filed in your archive, not from anything in the upload folder.
+      filed in your archive, not from anything in your input folders.
     </p>
 
     <p v-if="error" class="load-error">{{ error }}</p>
@@ -87,6 +121,20 @@ onUnmounted(() => timer && clearInterval(timer))
     <div v-if="loading" class="card skeleton" />
 
     <div v-else-if="status" class="card stat-card">
+      <div v-if="status.stopped" class="stopped" role="status">
+        <div>
+          <strong>Indexing is stopped.</strong>
+          You stopped {{ status.stoppedFull ? 'the full re-index' : 'indexing' }} on {{ status.stoppedAt }}.
+          docifier won't index the archive on its own until you start it again, not even after a
+          restart<template v-if="status.scanned && status.notIndexed > 0"> —
+          {{ status.notIndexed }} document(s) are not indexed yet</template>.
+          <template v-if="status.stoppedFull"> Restarting reads every document again from the start.</template>
+        </div>
+        <button class="btn btn-primary" @click="restart">
+          {{ status.stoppedFull ? 'Restart full re-index' : 'Restart indexing' }}
+        </button>
+      </div>
+
       <div class="row">
         <span class="label">Archive root</span>
         <code>{{ status.archive }}</code>
@@ -176,14 +224,39 @@ onUnmounted(() => timer && clearInterval(timer))
       or reorganized files directly in the archive outside of this app.
     </p>
 
-    <h2 class="section-title">Browse archive</h2>
-    <ArchiveBrowser v-if="status?.archive" />
+    <h2 class="section-title">Recent activity</h2>
+    <RecentActivity @reveal="reveal" @changed="archiveChanged" />
+
+    <h2 ref="browserSection" class="section-title">Browse archive</h2>
+    <ArchiveBrowser v-if="status?.archive" ref="browser" />
     <p v-else-if="!loading" class="footnote">Set an archive folder in Settings to browse it here.</p>
     </template>
   </div>
 </template>
 
 <style scoped>
+.stopped {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.8rem 1rem;
+  padding: 0.8rem 1rem;
+  margin-bottom: 1rem;
+  border: 1px solid var(--warning);
+  border-radius: var(--radius-sm);
+  background: var(--warning-soft);
+  font-size: 0.88rem;
+}
+
+.stopped > div {
+  flex: 1 1 22rem;
+}
+
+.stopped .btn {
+  flex: none;
+}
+
 .subtitle {
   color: var(--text-muted);
   font-size: 0.92rem;

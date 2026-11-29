@@ -14,9 +14,11 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"docifier/internal/ocr"
 	"docifier/internal/pdfdoc"
+	"docifier/internal/timing"
 )
 
 // Document bundles a document's extracted text with its metadata, none of
@@ -53,9 +55,12 @@ const minEmbeddedTextLen = 20
 // ExtractText renders the document's pages and returns each page's text —
 // trusting the PDF's own embedded text layer where it looks substantial,
 // otherwise running the rendered page image through the OCR sidecar — plus
-// the rendered page images themselves.
-func ExtractText(ctx context.Context, ocrClient *ocr.Client, path string, maxPages int, dpi float64) (string, [][]byte, error) {
+// the rendered page images themselves. rec, if not nil, is told how long
+// rendering and OCR took and how many pages were read.
+func ExtractText(ctx context.Context, ocrClient *ocr.Client, path string, maxPages int, dpi float64, rec *timing.Recorder) (string, [][]byte, error) {
+	start := time.Now()
 	pages, err := pdfdoc.Extract(path, dpi, maxPages)
+	rec.Since(timing.Render, start)
 	if err != nil {
 		return "", nil, fmt.Errorf("render pdf: %w", err)
 	}
@@ -63,19 +68,37 @@ func ExtractText(ctx context.Context, ocrClient *ocr.Client, path string, maxPag
 		return "", nil, fmt.Errorf("pdf has no pages")
 	}
 
-	var fullText strings.Builder
+	texts := make([]string, len(pages))
 	images := make([][]byte, 0, len(pages))
-	for _, p := range pages {
+	// Pages without a usable text layer all go to the OCR sidecar in one
+	// request, which reads them together faster than one at a time.
+	var ocrIdx []int
+	var ocrPNGs [][]byte
+	for i, p := range pages {
 		images = append(images, p.PNG)
-
-		text := strings.TrimSpace(p.Text)
-		if len(text) < minEmbeddedTextLen {
-			ocrText, err := ocrClient.Recognize(ctx, p.PNG)
-			if err != nil {
-				return "", nil, fmt.Errorf("ocr page %d: %w", p.Number, err)
-			}
-			text = strings.TrimSpace(ocrText)
+		texts[i] = strings.TrimSpace(p.Text)
+		if len(texts[i]) < minEmbeddedTextLen {
+			ocrIdx = append(ocrIdx, i)
+			ocrPNGs = append(ocrPNGs, p.PNG)
 		}
+	}
+	if rec != nil {
+		rec.Pages, rec.OCRPages = len(pages), len(ocrPNGs)
+	}
+	if len(ocrPNGs) > 0 {
+		start := time.Now()
+		ocrTexts, err := ocrClient.RecognizeBatch(ctx, ocrPNGs)
+		rec.Since(timing.OCR, start)
+		if err != nil {
+			return "", nil, fmt.Errorf("ocr %s: %w", pageList(pages, ocrIdx), err)
+		}
+		for j, i := range ocrIdx {
+			texts[i] = strings.TrimSpace(ocrTexts[j])
+		}
+	}
+
+	var fullText strings.Builder
+	for _, text := range texts {
 		if text != "" {
 			fullText.WriteString(text)
 			fullText.WriteString("\n\n")
@@ -83,6 +106,19 @@ func ExtractText(ctx context.Context, ocrClient *ocr.Client, path string, maxPag
 	}
 
 	return strings.TrimSpace(fullText.String()), images, nil
+}
+
+// pageList names the pages at idx for an error message: "page 2" or
+// "pages 1, 3".
+func pageList(pages []pdfdoc.Page, idx []int) string {
+	nums := make([]string, len(idx))
+	for j, i := range idx {
+		nums[j] = fmt.Sprint(pages[i].Number)
+	}
+	if len(nums) == 1 {
+		return "page " + nums[0]
+	}
+	return "pages " + strings.Join(nums, ", ")
 }
 
 // Preview returns a short, cheap stand-in for a document summary: just the

@@ -1,7 +1,10 @@
 <script setup>
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import ConfidenceBadge from './ConfidenceBadge.vue'
-import { settingsState } from '../settingsStore.js'
+import ArchivePath from './ArchivePath.vue'
+import ArchiveFolderPicker from './ArchiveFolderPicker.vue'
+import { archiveNames, hasSeveralArchives, joinArchivePath, splitArchivePath } from '../archivePath.js'
+import { extensionOf, fromTemplate } from '../filenameDate.js'
 import { thumbnailUrl, pendingFileUrl, acceptPending, rejectPending, retryPending, browseArchive } from '../api.js'
 
 const props = defineProps({
@@ -13,8 +16,28 @@ const props = defineProps({
 // drops the card when the server has confirmed the move/rejection.
 const emit = defineEmits(['resolved', 'reprocess', 'select'])
 
-const dir = ref(props.item.suggestedDir ?? '')
-const filename = ref(props.item.suggestedFilename ?? '')
+// The destination folder: with several archive folders, which one (picked
+// from a list) and the folder inside it; with one, just the folder.
+const several = computed(() => hasSeveralArchives())
+const archives = computed(() => archiveNames())
+const destArchive = ref('')
+const destSub = ref('')
+const dir = computed({
+  get: () => (several.value ? joinArchivePath(destArchive.value, destSub.value) : destSub.value),
+  set: (v) => {
+    const { archive, rest } = splitArchivePath(v)
+    destArchive.value = archive
+    destSub.value = rest
+  },
+})
+dir.value = props.item.suggestedDir ?? ''
+// Docifier's own suggestion, as the fields first showed it, for Reset.
+const suggestedDir = dir.value
+const suggestedFilename = props.item.suggestedFilename ?? ''
+const browsing = ref(false)
+const filename = ref(suggestedFilename)
+const dirChanged = computed(() => dir.value !== suggestedDir)
+const filenameChanged = computed(() => filename.value !== suggestedFilename)
 const busy = ref(false)
 const error = ref('')
 const imgFailed = ref(false)
@@ -23,7 +46,7 @@ const imgFailed = ref(false)
 // against it: same naming style? already there? Listed for the selected card
 // only (one request per card on a long queue would be wasteful, and in ownCloud
 // each is a round trip), and kept in step with the Folder field.
-const folder = reactive({ loading: false, exists: true, files: [], dirs: [], error: '' })
+const folder = reactive({ loading: false, exists: true, files: [], error: '' })
 const maxFilesShown = 40
 let folderRequest = 0
 let folderTimer = null
@@ -33,21 +56,29 @@ function folderPath() {
   return d === '.' ? '' : d
 }
 
+// Several archives, none picked yet: there is no folder to list.
+const noArchive = computed(() => several.value && !destArchive.value)
+
 async function loadFolder() {
   const mine = ++folderRequest
+  if (noArchive.value) {
+    folder.files = []
+    folder.exists = true
+    folder.error = ''
+    folder.loading = false
+    return
+  }
   folder.loading = true
   try {
     const res = await browseArchive(folderPath(), { stats: false })
     if (mine !== folderRequest) return // the field changed meanwhile
     const entries = res.entries ?? []
     folder.files = entries.filter((e) => !e.isDir)
-    folder.dirs = entries.filter((e) => e.isDir)
     folder.exists = true
     folder.error = ''
   } catch (e) {
     if (mine !== folderRequest) return
     folder.files = []
-    folder.dirs = []
     // The server answers "not a directory" for a folder that isn't there yet:
     // that is normal for a suggestion that creates a new one.
     const missing = /not a directory/i.test(e.message || '')
@@ -82,13 +113,49 @@ const clashes = (name) => name === filename.value.trim()
 const candidates = props.item.candidates ?? []
 const dateOptions = props.item.dateOptions ?? []
 
+// A file already in the folder can serve as the template for the filename:
+// its name is kept and only its date is swapped for the one picked here.
+const template = ref('')
+const extension = extensionOf(suggestedFilename) || extensionOf(props.item.sourcePath ?? '') || '.pdf'
+const templated = (date) => fromTemplate(template.value, date, extension)
+
 // Which date option is in effect is derived from the filename itself, so the
 // highlight follows the field: picking a chip sets the filename, and editing
-// the filename by hand away from every option clears the highlight.
-const activeDateOption = computed(() => dateOptions.find((o) => o.filename === filename.value.trim()))
+// the filename by hand away from every option clears the highlight. A
+// filename made from the template counts for the date it was made with.
+const activeDateOption = computed(() => {
+  const name = filename.value.trim()
+  return dateOptions.find((o) => o.filename === name || (template.value && templated(o.date) === name))
+})
+
+// The date a template gets: the chip in effect, else the one last picked
+// (the filename may have been edited since), else docifier's choice.
+const suggestedDate = dateOptions.find((o) => o.filename === suggestedFilename)?.date ?? props.item.docDate ?? ''
+const pickedDate = ref(suggestedDate)
+const currentDate = computed(() => (activeDateOption.value ? activeDateOption.value.date : pickedDate.value))
+// Whether the filename is still exactly what the template gave.
+const usingTemplate = computed(() => !!template.value && filename.value.trim() === templated(currentDate.value))
 
 function pickDate(option) {
-  filename.value = option.filename
+  const keepTemplate = usingTemplate.value
+  pickedDate.value = option.date
+  filename.value = keepTemplate ? templated(option.date) : option.filename
+}
+
+function useTemplate(name) {
+  const date = currentDate.value
+  template.value = name
+  filename.value = templated(date)
+}
+
+function resetFilename() {
+  template.value = ''
+  pickedDate.value = suggestedDate
+  filename.value = suggestedFilename
+}
+
+function resetDir() {
+  dir.value = suggestedDir
 }
 
 function percent(p) {
@@ -133,7 +200,16 @@ function pickCandidate(candidateDir) {
   dir.value = candidateDir
 }
 
+function chooseFolder(p) {
+  dir.value = p
+  browsing.value = false
+}
+
 async function accept() {
+  if (noArchive.value) {
+    error.value = 'Choose the archive to file it into.'
+    return
+  }
   if (!filename.value.trim()) {
     error.value = 'Filename cannot be empty.'
     return
@@ -210,7 +286,6 @@ async function reject() {
         <ConfidenceBadge :confidence="item.confidence" />
       </div>
 
-      <p v-if="item.summary" class="summary">{{ item.summary }}</p>
       <p v-if="item.rationale" class="rationale">{{ item.rationale }}</p>
 
       <div v-if="dateOptions.length > 1" class="candidates">
@@ -245,11 +320,16 @@ async function reject() {
             :disabled="busy"
             @click="pickCandidate(c.dir)"
           >
-            {{ c.dir || '(archive root)' }}
+            <ArchivePath :path="c.dir" />
             <span class="candidate-count">{{ c.count }} similar</span>
           </button>
         </div>
       </div>
+
+      <details v-if="item.summary" class="details" @click.stop>
+        <summary>Summary</summary>
+        <p class="summary-text">{{ item.summary }}</p>
+      </details>
 
       <details v-if="hasDetails" class="details" @click.stop>
         <summary>Why this suggestion?</summary>
@@ -259,7 +339,7 @@ async function reject() {
           <ul>
             <li v-for="n in neighbors" :key="n.path">
               <span class="score">{{ pct(n.score) }}</span>
-              <span class="path">{{ n.path }}</span>
+              <ArchivePath class="path" :path="n.path" />
             </li>
           </ul>
         </section>
@@ -269,7 +349,7 @@ async function reject() {
           <ul>
             <li v-for="c in candidates" :key="c.dir">
               <span class="score">{{ pct(c.score) }}</span>
-              <span class="path">{{ c.dir || '(archive root)' }}</span>
+              <ArchivePath class="path" :path="c.dir" />
               <span class="candidate-count">{{ c.count }} similar</span>
             </li>
           </ul>
@@ -296,11 +376,51 @@ async function reject() {
       </details>
 
       <div class="field">
-        <label :for="`dir-${item.id}`">{{ settingsState.archives.length > 1 ? 'Folder (starts with the name of one of your archive folders)' : 'Folder (relative to archive root)' }}</label>
-        <input :id="`dir-${item.id}`" v-model="dir" type="text" :disabled="busy" />
+        <div class="field-head">
+          <label :for="`dir-${item.id}`">{{ several ? 'Archive and folder' : 'Folder (relative to archive root)' }}</label>
+          <button
+            v-if="dirChanged"
+            type="button"
+            class="reset-link"
+            :disabled="busy"
+            title="Back to the folder docifier suggested"
+            @click.stop="resetDir"
+          >Reset</button>
+        </div>
+        <div class="dest">
+          <select
+            v-if="several"
+            v-model="destArchive"
+            class="dest-archive"
+            aria-label="Archive"
+            :class="{ invalid: error && noArchive }"
+            :disabled="busy"
+          >
+            <option value="" disabled>Archive…</option>
+            <option v-for="a in archives" :key="a" :value="a">{{ a }}</option>
+          </select>
+          <input
+            :id="`dir-${item.id}`"
+            v-model="destSub"
+            type="text"
+            :placeholder="several ? 'top level of the archive' : 'archive root'"
+            :disabled="busy"
+          />
+          <button type="button" class="btn btn-sm" :disabled="busy" @click.stop="browsing = true">Browse…</button>
+        </div>
       </div>
       <div class="field">
-        <label :for="`file-${item.id}`">Filename</label>
+        <div class="field-head">
+          <label :for="`file-${item.id}`">Filename</label>
+          <button
+            v-if="filenameChanged"
+            type="button"
+            class="reset-link"
+            :disabled="busy"
+            title="Back to the filename docifier suggested"
+            @click.stop="resetFilename"
+          >Reset</button>
+        </div>
         <input
           :id="`file-${item.id}`"
           v-model="filename"
@@ -308,6 +428,9 @@ async function reject() {
           :class="{ invalid: error && !filename.trim() }"
           :disabled="busy"
         />
+        <p v-if="usingTemplate" class="field-note">
+          Follows <span class="mono">{{ template }}</span>; picking another date keeps it.
+        </p>
       </div>
 
       <div class="folder-files">
@@ -318,25 +441,28 @@ async function reject() {
         </div>
 
         <p v-if="!selected" class="note">Click this card to list the files in the folder.</p>
+        <p v-else-if="noArchive" class="note">Choose an archive to see what is in the folder.</p>
         <template v-else>
           <p v-if="folder.error" class="error-text">{{ folder.error }}</p>
           <p v-else-if="!folder.exists" class="note">This folder doesn't exist yet — it will be created when you accept.</p>
           <template v-else>
-            <div v-if="folder.dirs.length" class="subfolders">
-              <span class="note">Subfolders:</span>
-              <button
-                v-for="d in folder.dirs"
-                :key="d.path"
-                type="button"
-                class="subfolder"
-                :disabled="busy"
-                @click="dir = d.path"
-              >{{ d.name }}</button>
-            </div>
             <ul v-if="shownFiles.length" class="file-list">
-              <li v-for="f in shownFiles" :key="f.path" :class="{ clash: clashes(f.name) }">
-                <span class="mono">{{ f.name }}</span>
-                <span v-if="clashes(f.name)" class="clash-note">same name — accepting will be refused</span>
+              <li
+                v-for="f in shownFiles"
+                :key="f.path"
+                :class="{ clash: clashes(f.name), template: usingTemplate && template === f.name }"
+              >
+                <span class="file-name">
+                  <span class="mono">{{ f.name }}</span>
+                  <span v-if="clashes(f.name)" class="clash-note">same name — accepting will be refused</span>
+                </span>
+                <button
+                  type="button"
+                  class="template-btn"
+                  :disabled="busy"
+                  :title="`Name this document like ${f.name}, with the date picked above`"
+                  @click.stop="useTemplate(f.name)"
+                >Use as template</button>
               </li>
             </ul>
             <p v-else-if="!folder.loading" class="note">No files in this folder yet.</p>
@@ -360,6 +486,8 @@ async function reject() {
         <button class="btn btn-danger-ghost" :disabled="busy" @click="reject">Reject</button>
       </div>
     </div>
+
+    <ArchiveFolderPicker v-if="browsing" :start="dir" @select="chooseFolder" @close="browsing = false" />
 
     <Teleport to="body">
       <div v-if="openPrompt" class="overlay" @click.self="openPrompt = null">
@@ -472,9 +600,41 @@ async function reject() {
   font-size: 0.82rem;
 }
 
-.summary {
-  margin: 0 0 0.3rem;
-  font-size: 0.92rem;
+.summary-text {
+  margin: 0.4rem 0 0;
+  font-size: 0.86rem;
+  color: var(--text);
+}
+
+.dest {
+  display: flex;
+  gap: 0.4rem;
+  align-items: stretch;
+}
+
+.dest input {
+  flex: 1;
+  min-width: 0;
+}
+
+.dest-archive {
+  flex: 0 1 auto;
+  max-width: 35%;
+  min-width: 5.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.85rem;
+  padding: 0 0.4rem;
+}
+
+.dest-archive.invalid {
+  border-color: var(--danger);
+}
+
+.dest .btn {
+  flex: none;
 }
 
 .rationale {
@@ -486,6 +646,35 @@ async function reject() {
 
 .field + .field {
   margin-top: 0.55rem;
+}
+
+.field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.reset-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 0.75rem;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.reset-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.field-note {
+  margin: 0.3rem 0 0;
+  font-size: 0.75rem;
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
 }
 
 .candidates {
@@ -613,28 +802,6 @@ async function reject() {
   margin: 0;
 }
 
-.subfolders {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.3rem;
-  margin-bottom: 0.4rem;
-}
-
-.subfolder {
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  border-radius: var(--radius-sm);
-  padding: 0.1rem 0.5rem;
-  font-size: 0.78rem;
-  cursor: pointer;
-}
-
-.subfolder:hover {
-  border-color: var(--accent);
-}
-
 .file-list {
   list-style: none;
   margin: 0;
@@ -647,8 +814,53 @@ async function reject() {
 }
 
 .file-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
   padding: 0.1rem 0;
+}
+
+.file-name {
+  flex: 1;
+  min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.file-list li.template .file-name {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* Quiet until the row is pointed at or focused, so a long list stays
+   readable; always shown where there is no hover (touch). */
+.template-btn {
+  flex: none;
+  padding: 0.05rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  font-weight: 560;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.1s ease;
+}
+
+.file-list li:hover .template-btn,
+.template-btn:focus-visible {
+  opacity: 1;
+}
+
+.template-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+@media (hover: none) {
+  .template-btn {
+    opacity: 1;
+  }
 }
 
 .file-list li.clash {

@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"docifier/internal/auth"
 )
@@ -27,6 +28,8 @@ const (
 	EnvLocalRoot             = "DOCIFIER_LOCAL_ROOT"
 	EnvSecretKey             = "DOCIFIER_SECRET_KEY"
 	EnvDisablePasswordHelper = "DOCIFIER_DISABLE_PASSWORD_HELPER"
+	EnvSMBRoot               = "DOCIFIER_SMB_ROOT"
+	EnvSMBAddress            = "DOCIFIER_SMB_ADDRESS"
 )
 
 type Config struct {
@@ -49,6 +52,17 @@ type Config struct {
 	SecretKey string
 
 	DisablePasswordHelper bool
+
+	// SMBRoot, if set, turns on SMB scanner folders: the folder shared with
+	// the Samba sidecar (shares, private inboxes and the logins file). Empty
+	// means SMB folders are not offered.
+	SMBRoot string
+	// SMBAddress is the server name or IP scanners reach Samba at, shown in
+	// Settings. Empty means the host name the browser used.
+	SMBAddress string
+	// SMBQuiet is how long a closed scan must stay unchanged before it is
+	// taken off its share.
+	SMBQuiet time.Duration
 
 	OllamaHost  string
 	OCRHost     string
@@ -77,8 +91,10 @@ type Config struct {
 // argon2id hash (create one with the /password page or `docifier
 // hash-password`).
 type File struct {
-	Users     []auth.User `json:"users"`
-	LocalRoot string      `json:"local_root"`
+	Users      []auth.User `json:"users"`
+	LocalRoot  string      `json:"local_root"`
+	SMBRoot    string      `json:"smb_root"`
+	SMBAddress string      `json:"smb_address"`
 }
 
 // LoadFile reads and validates a configuration file. Unknown fields are an
@@ -111,12 +127,15 @@ func Parse(args []string, getenv func(string) string, errOut io.Writer) (*Config
 	fs := flag.NewFlagSet("docifier", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 
-	var configFile, localRoot string
+	var configFile, localRoot, smbRoot, smbAddress string
 	var disableHelper bool
 	fs.StringVar(&configFile, "config", "", "path of the JSON configuration file with the users (env "+EnvConfig+")")
 	fs.StringVar(&localRoot, "local-root", "", "confine users' server-side folders to this directory; use /data/{user} to give each user their own; empty = unrestricted (env "+EnvLocalRoot+")")
 	fs.BoolVar(&disableHelper, "disable-password-helper", false, "turn off the public /password page that hashes a password (env "+EnvDisablePasswordHelper+")")
 	fs.StringVar(&c.DBPath, "db", "docifier.db", "path to the SQLite catalog/state database")
+	fs.StringVar(&smbRoot, "smb-root", "", "turn on SMB scanner folders: the folder shared with the Samba sidecar; empty = off (env "+EnvSMBRoot+")")
+	fs.StringVar(&smbAddress, "smb-address", "", "server name or IP that scanners reach the SMB service at, shown in Settings; empty = the host name in the browser (env "+EnvSMBAddress+")")
+	fs.DurationVar(&c.SMBQuiet, "smb-quiet", 10*time.Second, "how long a closed scan must stay unchanged before it is taken off its SMB share")
 
 	fs.StringVar(&c.OllamaHost, "ollama-host", "http://localhost:11434", "base URL of the local Ollama server")
 	fs.StringVar(&c.OCRHost, "ocr-host", "http://localhost:8000", "base URL of the docifier-ocr sidecar used to read scanned pages")
@@ -154,6 +173,11 @@ func Parse(args []string, getenv func(string) string, errOut io.Writer) (*Config
 	}
 
 	c.LocalRoot = firstNonEmpty(localRoot, getenv(EnvLocalRoot), file.LocalRoot)
+	c.SMBRoot = firstNonEmpty(smbRoot, getenv(EnvSMBRoot), file.SMBRoot)
+	c.SMBAddress = firstNonEmpty(smbAddress, getenv(EnvSMBAddress), file.SMBAddress)
+	if c.SMBQuiet < time.Second {
+		return nil, errors.New("-smb-quiet must be at least 1s")
+	}
 	c.SecretKey = getenv(EnvSecretKey)
 	c.DisablePasswordHelper = disableHelper || isTrue(getenv(EnvDisablePasswordHelper))
 

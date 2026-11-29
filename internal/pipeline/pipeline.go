@@ -16,6 +16,7 @@ import (
 	"docifier/internal/storage"
 	"docifier/internal/store"
 	"docifier/internal/suggest"
+	"docifier/internal/timing"
 )
 
 // progressInterval throttles how often a streaming model call's
@@ -63,14 +64,26 @@ func (p *Pipeline) Process(ctx context.Context, user, path string) {
 		log.Printf("mark processing %s: %v", path, err)
 	}
 
+	// How long each step takes, for the statistics in Settings. Kept for a
+	// document that fails part way too: the steps it got through still
+	// took that long.
+	rec := timing.New()
+	defer func() {
+		if err := db.RecordProcessing(user, store.StatsReview, path, rec); err != nil {
+			log.Printf("record statistics for %s: %v", path, err)
+		}
+	}()
+
 	setStage(db, user, path, "extract")
 	if upload == nil {
-		p.recordError(user, path, "extract", "the upload folder is not available — check it in Settings")
+		p.recordError(user, path, "extract", "the input folder is not available — check it in Settings")
 		return
 	}
 	// The renderer needs a file on this machine: the file itself for a
 	// folder on the server, a temporary download for ownCloud.
+	start := time.Now()
 	local, cleanup, err := storage.Fetch(ctx, upload, path)
+	rec.Since(timing.Fetch, start)
 	if err != nil {
 		log.Printf("fetch %s: %v", path, err)
 		p.recordError(user, path, "extract", err.Error())
@@ -78,7 +91,7 @@ func (p *Pipeline) Process(ctx context.Context, user, path string) {
 	}
 	defer cleanup()
 
-	fullText, images, err := extract.ExtractText(ctx, p.App.OCRClient(), local, p.Cfg.MaxPagesForVision, p.Cfg.RenderDPI)
+	fullText, images, err := extract.ExtractText(ctx, p.App.OCRClient(), local, p.Cfg.MaxPagesForVision, p.Cfg.RenderDPI, rec)
 	if err != nil {
 		log.Printf("extract %s: %v", path, err)
 		p.recordError(user, path, "extract", err.Error())
@@ -86,7 +99,9 @@ func (p *Pipeline) Process(ctx context.Context, user, path string) {
 	}
 
 	setStage(db, user, path, "embed")
+	start = time.Now()
 	embedding, err := client.Embed(ctx, models.EmbedModel, fullText)
+	rec.Since(timing.Embed, start)
 	if err != nil {
 		log.Printf("embed %s: %v", path, err)
 		p.recordError(user, path, "embed", err.Error())
@@ -94,8 +109,10 @@ func (p *Pipeline) Process(ctx context.Context, user, path string) {
 	}
 
 	setStage(db, user, path, "catalog")
+	start = time.Now()
 	catalog, err := db.AllCatalogEntries(user)
 	if err != nil {
+		rec.Since(timing.Retrieve, start)
 		log.Printf("load catalog: %v", err)
 		p.recordError(user, path, "catalog", err.Error())
 		return
@@ -118,10 +135,13 @@ func (p *Pipeline) Process(ctx context.Context, user, path string) {
 		DocType:  suggest.GuessDocType(neighbors, embedding, corrections, p.Cfg.TopKCorrections),
 		FullText: fullText,
 	}
+	rec.Since(timing.Retrieve, start)
 
 	setStage(db, user, path, "analyze")
+	start = time.Now()
 	analysis, err := suggest.Analyze(ctx, client, models.VisionModel, fullText, analysisChars,
 		progressReporter(db, user, path, "analyze"))
+	rec.Since(timing.Analyze, start)
 	if err != nil {
 		log.Printf("analyze %s: %v (falling back to dates found in the text)", path, err)
 	}
@@ -136,14 +156,17 @@ func (p *Pipeline) Process(ctx context.Context, user, path string) {
 	}
 
 	setStage(db, user, path, "suggest")
+	start = time.Now()
 	sg, err := suggest.Suggest(ctx, client, models.VisionModel, doc, embedding, neighbors, corrections, p.Cfg.TopKCorrections, p.Cfg.MaxDirCandidates,
 		progressReporter(db, user, path, "suggest"))
+	rec.Since(timing.Suggest, start)
 	if err != nil {
 		log.Printf("suggest %s: %v", path, err)
 		p.recordError(user, path, "suggest", err.Error())
 		return
 	}
 
+	start = time.Now()
 	var thumb []byte
 	if len(images) > 0 {
 		thumb = images[0]
@@ -188,6 +211,7 @@ func (p *Pipeline) Process(ctx context.Context, user, path string) {
 		Confidence:        sg.Confidence,
 		ThumbnailPNG:      thumb,
 	})
+	rec.Since(timing.Save, start)
 	if err != nil {
 		log.Printf("insert pending %s: %v", path, err)
 		return

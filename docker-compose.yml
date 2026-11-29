@@ -1,9 +1,48 @@
+# Everything the services store is kept in one folder, STORAGE_DIR (default
+# ./_tmp next to this file):
+#   db/          docifier's database and the key for stored ownCloud passwords
+#   data/        users' folders on the server (data/<username>)
+#   smb/         SMB scanner shares, inboxes and logins (if turned on)
+#   ollama/      Ollama's models
+#   ocr-models/  the OCR engine's model weights
+# Deleting that folder starts from scratch.
+
 services:
+  # One-shot: creates the folders above and gives docifier's to its user
+  # (UID/GID 10001). Without it Docker would create missing folders as root,
+  # and docifier could not write to them.
+  storage-init:
+    image: debian:bookworm-slim
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ${STORAGE_DIR:-./_tmp}:/storage
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        cd /storage
+        mkdir -p db data smb/drop smb/inbox smb/etc ollama ocr-models
+        chmod 700 smb/drop smb/inbox smb/etc
+        # The database folder recursively: files left by an image that ran
+        # as root would make the database read-only.
+        chown -R 10001:10001 db && chown 10001:10001 data smb smb/drop smb/inbox smb/etc ||
+          echo "storage-init: could not hand db/, data/ and smb/ to uid 10001; docifier will say what it cannot write" >&2
+
   ollama:
     image: ollama/ollama:latest
     restart: unless-stopped
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
     volumes:
-      - ollama_data:/root/.ollama
+      - ${STORAGE_DIR:-./_tmp}/ollama:/root/.ollama
     ports:
       - "11434:11434"
     healthcheck:
@@ -42,14 +81,66 @@ services:
   ocr:
     build: ./ocrservice
     restart: unless-stopped
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    environment:
+      # CPUs PyTorch runs on: "auto" keeps to the performance cores of Intel
+      # CPUs that mix performance and efficiency cores (faster than using
+      # all), "all", or a list such as 0-5. See ocrservice/app.py.
+      - OCR_CPUS=${OCR_CPUS:-auto}
+      - OCR_THREADS=${OCR_THREADS:-}
+      - OCR_DEVICE=${OCR_DEVICE:-auto}
     volumes:
-      - ocr_models:/root/.cache
+      - ${STORAGE_DIR:-./_tmp}/ocr-models:/root/.cache
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 30
       start_period: 180s
+
+  # Optional: SMB scanner folders. Scanners log in with the login of one SMB
+  # upload folder (created in docifier's Settings) and drop their scans on its
+  # share; docifier takes each one off within seconds, so a share always looks
+  # empty. Started only with the "smb" profile: set COMPOSE_PROFILES=smb and
+  # DOCIFIER_SMB_ROOT=/data/smb in .env (see .env.example).
+  samba:
+    build: ./smbservice
+    profiles: ["smb"]
+    restart: unless-stopped
+    # smbd needs root inside the container to switch to each login; it gets
+    # only the capabilities for that.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # Most scanners can only use port 445. Bind it to the LAN address of
+      # this machine (SMB_BIND=192.168.1.10) rather than every interface, and
+      # never expose it to the internet.
+      - "${SMB_BIND:-0.0.0.0}:${SMB_PORT:-445}:445"
+    environment:
+      # Lowest SMB version and NTLM logins accepted. Only for scanners that
+      # can't do better: SMB_MIN_PROTOCOL=NT1 (SMB1) and SMB_NTLM_AUTH=yes
+      # (NTLMv1) — both are insecure.
+      - SMB_MIN_PROTOCOL=${SMB_MIN_PROTOCOL:-SMB2_10}
+      - SMB_NTLM_AUTH=${SMB_NTLM_AUTH:-ntlmv2-only}
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    volumes:
+      # Only the shares and (read-only) the logins docifier writes; the
+      # private inboxes the scans are moved to are not mounted here.
+      - ${STORAGE_DIR:-./_tmp}/smb/drop:/smb/drop
+      - ${STORAGE_DIR:-./_tmp}/smb/etc:/smb/etc:ro
 
   docifier:
     build: .
@@ -61,6 +152,8 @@ services:
     security_opt:
       - no-new-privileges:true
     depends_on:
+      storage-init:
+        condition: service_completed_successfully
       ollama:
         condition: service_healthy
       ollama-pull:
@@ -75,17 +168,24 @@ services:
       # "$" doubled, as Compose needs) or with `docifier hash-password`.
       - DOCIFIER_USERS=${DOCIFIER_USERS:-}
       # Optional: protects the stored ownCloud app passwords. Without it a
-      # random key is kept next to the database, in the docifier_db volume.
+      # random key is kept next to the database, in STORAGE_DIR/db.
       - DOCIFIER_SECRET_KEY=${DOCIFIER_SECRET_KEY:-}
+      # SMB scanner folders: on when set to /data/smb (and the samba service
+      # runs, see above). SMB_ADDRESS is what scanners use to reach this
+      # machine, shown in Settings (default: the host name in the browser).
+      - DOCIFIER_SMB_ROOT=${DOCIFIER_SMB_ROOT:-}
+      - DOCIFIER_SMB_ADDRESS=${SMB_ADDRESS:-}
     volumes:
+      # The database and the key for stored ownCloud passwords.
+      - ${STORAGE_DIR:-./_tmp}/db:/data/db
       # Folders on the server that users may choose as upload/archive folder.
       # Each user is confined to their own subfolder (see -local-root below);
       # users who keep their files in ownCloud don't need this.
-      # The container runs as UID/GID 10001, so this host folder must be
-      # writable by it: `sudo chown -R 10001:10001 ./data` (Linux; Docker
-      # Desktop on macOS/Windows maps ownership automatically).
-      - ${DATA_DIR:-./data}:/data/users
-      - docifier_db:/data/db
+      - ${STORAGE_DIR:-./_tmp}/data:/data/users
+      # SMB scanner folders: the shares, the private inboxes and the logins
+      # file. Kept apart from data/ on purpose, so no user's folder can be
+      # inside it.
+      - ${STORAGE_DIR:-./_tmp}/smb:/data/smb
       # A configuration file works too (users as JSON, see README):
       # - ./docifier.json:/config/docifier.json:ro
       # and add "-config=/config/docifier.json" to the command below.
@@ -97,8 +197,3 @@ services:
       - -vision-model=${VISION_MODEL:-qwen2.5:1.5b}
       - -embed-model=${EMBED_MODEL:-embeddinggemma}
       - -http-addr=:8787
-
-volumes:
-  ollama_data:
-  ocr_models:
-  docifier_db:

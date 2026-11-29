@@ -22,6 +22,7 @@ type Status struct {
 	Pausing    bool
 	Done       int
 	Total      int
+	Current    string // the file being indexed right now
 	LastAdded  int
 	LastDone   int // documents read in the last run
 	LastErr    string
@@ -58,6 +59,11 @@ type Tracker struct {
 	resume  chan struct{} // non-nil while paused; closed to resume
 	cancel  context.CancelFunc
 	stopped chan struct{} // closed when the current run is over
+
+	// Completed, if set, is called after a run went through to the end
+	// (not stopped, no error) — e.g. to forget a pause that was asked for
+	// while its last document was read.
+	Completed func()
 }
 
 func (t *Tracker) Snapshot() Status {
@@ -92,6 +98,14 @@ func (t *Tracker) Coverage(db *store.DB, user string) (Coverage, error) {
 	return c, nil
 }
 
+// Listed returns the archive's files as of the last listing (by a scan or a
+// run), and whether it has been listed yet. The slice must not be changed.
+func (t *Tracker) Listed() ([]string, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.paths, t.listed
+}
+
 func (t *Tracker) setPaths(paths []string) {
 	t.mu.Lock()
 	t.paths, t.listed = paths, true
@@ -109,6 +123,17 @@ func (t *Tracker) Start(db *store.DB, user string, client *ollama.Client, ocrCli
 
 // StartMode is Start with the choice of what to index.
 func (t *Tracker) StartMode(mode Mode, db *store.DB, user string, client *ollama.Client, ocrClient *ocr.Client, embedModel string, maxPages int, dpi float64, archive storage.FS) bool {
+	return t.start(mode, false, db, user, client, ocrClient, embedModel, maxPages, dpi, archive)
+}
+
+// StartModePaused is StartMode for a run that is paused from the outset:
+// it lists the archive, then waits before its first document until it is
+// resumed (or stopped). It is how a pause outlives a restart.
+func (t *Tracker) StartModePaused(mode Mode, db *store.DB, user string, client *ollama.Client, ocrClient *ocr.Client, embedModel string, maxPages int, dpi float64, archive storage.FS) bool {
+	return t.start(mode, true, db, user, client, ocrClient, embedModel, maxPages, dpi, archive)
+}
+
+func (t *Tracker) start(mode Mode, paused bool, db *store.DB, user string, client *ollama.Client, ocrClient *ocr.Client, embedModel string, maxPages int, dpi float64, archive storage.FS) bool {
 	t.mu.Lock()
 	if t.status.Running {
 		t.mu.Unlock()
@@ -121,6 +146,10 @@ func (t *Tracker) StartMode(mode Mode, db *store.DB, user string, client *ollama
 	t.status.Running = true
 	t.status.Mode = mode
 	t.status.Paused, t.status.Pausing = false, false
+	if paused {
+		t.resume = make(chan struct{})
+		t.status.Paused, t.status.Pausing = true, true
+	}
 	t.status.Done = 0
 	t.status.Total = 0
 	t.status.LastErr = ""
@@ -140,23 +169,36 @@ func (t *Tracker) StartMode(mode Mode, db *store.DB, user string, client *ollama
 				t.status.Total = total
 				t.mu.Unlock()
 			},
+			Started: func(rel string) {
+				t.mu.Lock()
+				t.status.Current = rel
+				t.mu.Unlock()
+			},
 			Wait: t.waitIfPaused,
 		})
 
 		t.mu.Lock()
 		t.status.Running = false
+		t.status.Current = ""
 		t.status.Paused, t.status.Pausing = false, false
 		t.resume = nil
 		t.status.HasRunOnce = true
 		t.status.LastAdded = res.Added
 		t.status.LastDone = res.Indexed
 		t.status.FinishedAt = time.Now()
+		completed := false
 		if ctx.Err() != nil {
 			t.status.LastStop = true
 		} else if err != nil {
 			t.status.LastErr = err.Error()
+		} else {
+			completed = true
 		}
+		done := t.Completed
 		t.mu.Unlock()
+		if completed && done != nil {
+			done()
+		}
 	}()
 
 	return true
@@ -213,17 +255,19 @@ func (t *Tracker) Resume() bool {
 }
 
 // Stop ends the running run (paused or not) and waits until it is over.
-// Documents already indexed stay indexed.
-func (t *Tracker) Stop() {
+// Documents already indexed stay indexed. It reports whether there was a
+// run to stop, and in which mode it ran.
+func (t *Tracker) Stop() (stopped bool, mode Mode) {
 	t.mu.Lock()
-	cancel, stopped := t.cancel, t.stopped
-	running := t.status.Running
+	cancel, done := t.cancel, t.stopped
+	running, mode := t.status.Running, t.status.Mode
 	t.mu.Unlock()
 	if !running || cancel == nil {
-		return
+		return false, mode
 	}
 	cancel()
-	<-stopped
+	<-done
+	return true, mode
 }
 
 // Scan lists the archive in the background, to learn what is not indexed

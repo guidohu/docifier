@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"docifier/internal/ocr"
+	"docifier/internal/timing"
 )
 
 // pdfWithEmbeddedText has a real, substantial text layer — the
@@ -90,7 +91,7 @@ func TestExtractTextTrustsSubstantialEmbeddedTextLayer(t *testing.T) {
 	}))
 	defer ocrSrv.Close()
 
-	text, images, err := ExtractText(context.Background(), ocr.New(ocrSrv.URL), path, 0, 100)
+	text, images, err := ExtractText(context.Background(), ocr.New(ocrSrv.URL), path, 0, 100, nil)
 	if err != nil {
 		t.Fatalf("ExtractText: %v", err)
 	}
@@ -110,14 +111,24 @@ func TestExtractTextFallsBackToOCRWhenEmbeddedTextIsSparse(t *testing.T) {
 
 	ocrCalled := false
 	ocrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ocr/batch" {
+			t.Errorf("expected pages to be sent to /ocr/batch, got %s", r.URL.Path)
+		}
 		ocrCalled = true
-		w.Write([]byte(`{"text":"OCR recognized this"}`))
+		w.Write([]byte(`{"texts":["OCR recognized this"]}`))
 	}))
 	defer ocrSrv.Close()
 
-	text, _, err := ExtractText(context.Background(), ocr.New(ocrSrv.URL), path, 0, 100)
+	rec := timing.New()
+	text, _, err := ExtractText(context.Background(), ocr.New(ocrSrv.URL), path, 0, 100, rec)
 	if err != nil {
 		t.Fatalf("ExtractText: %v", err)
+	}
+	if rec.Pages != 1 || rec.OCRPages != 1 {
+		t.Errorf("pages %d, OCR pages %d; want 1 and 1", rec.Pages, rec.OCRPages)
+	}
+	if steps := rec.Steps(); len(steps) != 2 || steps[0].Name != timing.Render || steps[1].Name != timing.OCR {
+		t.Errorf("steps = %v, want render then ocr", steps)
 	}
 	if !ocrCalled {
 		t.Error("expected OCR sidecar to be called when the page has no real embedded text layer")

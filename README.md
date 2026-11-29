@@ -1,6 +1,7 @@
 # Docifier
 
-Watches scanner output folders, reads each new PDF, and suggests where it
+Watches scanner output folders (on the server, in ownCloud, or shares a
+scanner delivers to over SMB), reads each new PDF, and suggests where it
 belongs in a document archive — a destination folder and a filename that
 follow the archive's existing conventions, including the date prefix its
 files use. Nothing moves until you approve it in a small web UI. Several
@@ -79,13 +80,13 @@ on to follow a date convention:
   through the pipeline again, e.g. after changing a model. Runs one document
   at a time.
 - **Accepted** — documents docifier has moved into the archive, newest first.
-  **Undo** moves one back to the upload folder under the name it arrived with,
+  **Undo** moves one back to the input folder under the name it arrived with,
   forgets the catalog entry and the correction that move created, and puts the
   document back in the review queue with its suggestion. It refuses, changing
   nothing, if the file is no longer where it was put or its old name is taken
-  in the upload folder. (Only documents accepted since this was added can be
+  in the input folder. (Only documents accepted since this was added can be
   undone; folders the move created are left in place.)
-- **Rejected** — rejected files stay in the upload folder and are listed
+- **Rejected** — rejected files stay in the input folder and are listed
   here; they are not picked up again after a restart, only by a manual
   **Reprocess**.
 - **Archive** — how many documents of the archive are indexed and how many
@@ -94,8 +95,11 @@ on to follow a date convention:
   the ones not indexed yet; **Full re-index** reads everything again (e.g. after
   changing the embedding model) and drops entries of files that are gone. A
   running index can be **paused**, resumed or stopped; what is already indexed
-  stays, and suggestions keep using the index meanwhile.
-- **Settings** — your upload and archive folders (on the server or in ownCloud); the shared models are shown read-only.
+  stays, and suggestions keep using the index meanwhile. **Stats** in the
+  browser shows, under each file, when it was last indexed and how long each
+  step took (fetching, rendering pages, OCR, embedding, saving) — for files
+  indexed since docifier records this.
+- **Settings** — your input folders (on the server, in ownCloud, or SMB shares) and archive folders, and the logins of your SMB shares; the shared models are shown read-only. **Statistics** charts where processing time goes, step by step: one chart for indexing the archive, one for new documents in the review queue (which adds finding similar documents and the language model calls for date & summary and for the name and folder). Each file counts with its latest run.
 - **Log out** — top right; the page also shows who is logged in.
 
 ## Users and logging in
@@ -106,8 +110,9 @@ variable** — the username in plain text, the password only as an
 **argon2id hash**, never as the password itself.
 
 **Getting a hash.** Open `/password` (for example
-`http://localhost:8787/password`), enter a password and copy the hash — the
-page also shows it ready to paste into each of the places below. It works
+`http://localhost:8787/password`), enter the username and password and copy
+the complete entry (`alice:$$argon2id$$…` for `.env`) — the page also shows it
+ready to paste into each of the other places below. It works
 before any user exists. Alternatively, on the server: `docifier hash-password`
 (reads the password from the terminal without echoing it, or from stdin).
 
@@ -133,7 +138,7 @@ A plain `"password"` is refused, and so is any unknown key.
 
 **Environment variable** `DOCIFIER_USERS` — entries `username:hash`,
 separated by `;` (quote it in a shell; in a Compose file or `.env`, every `$`
-must be doubled, which the `/password` page shows under "Docker Compose"):
+must be doubled, which the `/password` page shows under "Docker Compose / .env"):
 
 ```sh
 DOCIFIER_USERS='alice:$argon2id$v=19$m=65536,t=3,p=2$…;bob:$argon2id$…'
@@ -153,20 +158,35 @@ that sets `X-Forwarded-Proto`).
 ## Each user's folders
 
 After logging in for the first time a user lands on a short **setup
-wizard** (later: **Settings**), in steps. First they choose **where their
-documents are**: **on the server** or **in their ownCloud**. For ownCloud the
-**connection** (URL, username, app password, with a *Test connection* button)
-comes next; then they pick their **upload folder** (where their scanner puts
-new PDFs) and their **archive folder** (their existing, organized archive).
-(A setup with folders in both places is shown as "Mixed" and keeps working;
-choosing one of the two options moves them all.)
+wizard** (later: **Settings**), which has two parts:
 
-**Several folders.** A user can have **any number of upload folders and of
+1. **Input folders** — the folders docifier **watches for new files**; each
+   new PDF shows up in the review queue with a suggestion where to file it.
+   *Add an input folder* opens a dialog that guides through the three kinds:
+   - **Folder on this server** — pick a folder on the machine docifier runs
+     on (inside the user's own folder when a local root is set, see below),
+     or create one with *New folder*.
+   - **Folder in ownCloud** — pick or create a folder in their ownCloud
+     (WebDAV). If no ownCloud connection is set up yet, the dialog asks for
+     it first (URL, username, app password) and checks it.
+   - **New network share (SMB)** — when the administrator has turned it on:
+     a share with a login of its own that a scanner, or anyone the user gives
+     the login to, can send documents to (see *SMB shares* below).
+
+   A folder added in the dialog is saved straight away.
+2. **Archive folders** — the folders docifier **indexes** and where accepted
+   documents are **filed**: the user's existing, organized archives. They can
+   be **on the server** or **in ownCloud**, and must exist.
+
+When a folder is in ownCloud, the **connection** (URL, username, app
+password, with a *Test connection* button) appears as a third part.
+
+**Several folders.** A user can have **any number of input folders and of
 archive folders** (up to 10 each), e.g. one per scanner, or a family and a work
 archive. With several, each folder is shown under a **name** (made up from its
 path unless you give one), and the folders are one tree: a suggestion to file
 into the *Finance* folder of the archive called *Family* is `Family/Finance`,
-and a scan found in the upload folder *Hall* is `Hall/scan.pdf` (so two scans of
+and a scan found in the input folder *Hall* is `Hall/scan.pdf` (so two scans of
 the same name in different folders are two documents). The review card's folder
 field must then start with one of the archive names. With a single folder
 nothing is prefixed.
@@ -175,7 +195,7 @@ Adding, removing or renaming folders does not make docifier start over: the
 search index, the review queue, the undo history and past corrections are
 re-mapped to the new names, so a second archive means indexing only that one.
 Items of a folder you remove go with it. Two folders must not be the same, an
-archive must not contain another, and an upload folder must not be an archive
+archive must not contain another, and an input folder must not be an archive
 or inside one (new scans would look already filed). A folder that is
 unavailable at the moment (an unplugged drive) is skipped, with a warning on
 the Settings page, while the others keep working.
@@ -199,22 +219,23 @@ pick) each other's folders there; docifier warns about both cases at startup.
 ### ownCloud
 
 A folder can be in a user's own ownCloud, reached over **WebDAV**. In
-Settings choose "In my ownCloud" and fill in:
+Settings choose *Folder in ownCloud* (or "In ownCloud" for an archive) and fill in:
 
-- the **WebDAV URL**, normally `https://your-owncloud/remote.php/dav/files/YOUR-USERNAME/`
-  — folders are then given relative to it (`Scans`, `Documents/Archive`);
+- the **WebDAV URL**, typically `https://<domain>/remote.php/webdav` (the newer
+  `https://<domain>/remote.php/dav/files/<username>/` works too) — folders are
+  then given relative to it (`Scans`, `Documents/Archive`);
 - the **username**, and an **app password** (ownCloud → Settings → Security
   → App passwords), so the real password is never handed over.
 
 The folder picker browses ownCloud with these details. The connection can be
 **saved on its own**, before any folder is chosen (it is checked when you save);
 Settings then warns that nothing will be processed until there is at least one
-upload folder and one archive folder, and the Review queue and Archive pages say
+input folder and one archive folder, and the Review queue and Archive pages say
 that no folders have been configured, with a link to Settings. Write the top of
-your account as `/`; an empty folder row just means "no folder yet". The upload folder is
+your account as `/`; an empty folder row just means "no folder yet". An input folder is
 created if it does not exist; the archive must exist. New files are found by
-checking the upload folder every 30 seconds (ownCloud has no change events).
-A scan can be moved between kinds: an upload folder on the server with an
+checking the input folder every 30 seconds (ownCloud has no change events).
+A scan can be moved between kinds: an input folder on the server with an
 archive in ownCloud, or the reverse, works, and moves between two folders of
 one ownCloud are done server-side.
 
@@ -228,6 +249,73 @@ as long as the URL and username are unchanged.
 Note that users can make the server connect to any WebDAV URL they type, so
 on an installation open to people you don't trust, restrict outgoing
 connections from the server or container as you would for any such feature.
+
+### SMB shares
+
+Many scanners can only "scan to a network folder" (SMB). For them — or for
+anyone who should be able to send documents in — a user adds an input folder
+of the kind **New network share (SMB)** and gives it a name, e.g. *Hall*.
+docifier creates a **share with a login of its own** for that folder
+— share and username are the same, made from the user's name and the folder's
+(`alice-hall`) — and shows the login **once**: server, share, the full path
+(`\\192.168.1.10\alice-hall`), username and a generated password. Enter them in
+the scanner (as a scan-to-SMB / network folder destination, file type PDF).
+A scanner that can save to several destinations simply gets one per folder or
+per user.
+
+- **The share is only a drop-off point.** A few seconds after the scanner has
+  finished a file — it has been closed and then not changed for the quiet
+  period (`-smb-quiet`, default 10 s), so a scanner that pauses for the next
+  page isn't cut off — docifier moves it into a **private inbox** that is not
+  shared, under a name of its own (the arrival time in front of the scanner's
+  file name, as many scanners use the same name every time). From then on
+  the scan can't be reached over SMB, not even with that folder's login.
+  **Until then it can:** while a file is being written and during the quiet
+  period, everyone using the same login sees it on the share and can open,
+  overwrite or delete it (Samba maps them all to the same user). Give each
+  sender a share of its own if they shouldn't see each other's documents.
+  The inbox is what docifier watches as the input folder, so the scan
+  then shows up in the review queue like any other. Rejected scans stay in the
+  inbox, never on the share. Anything that isn't a PDF is deleted from the
+  share and reported next to the folder in Settings.
+- **Every login is isolated.** One login opens exactly one share; users never
+  see each other's shares, inboxes or documents, and a login can't be moved
+  to another user. Passwords are generated (16 letters and digits, which
+  scanner panels can type), only their NT hash is kept (encrypted, like the
+  ownCloud passwords), and **New password** next to the folder replaces one
+  that was lost.
+- **Removing** an SMB share (× next to it, then *Save*) deletes its login, share and inbox. It is
+  refused while scans from it are still waiting for review (accept or reject
+  them first); rejected ones are deleted with it.
+- Folders on the server can never be chosen inside the SMB folder (`-smb-root`),
+  whatever the local root.
+
+**Setting it up (administrator).** Samba runs as a sidecar container
+(`/smbservice`), started with the Compose profile `smb`. In `.env`:
+
+```sh
+COMPOSE_PROFILES=smb
+DOCIFIER_SMB_ROOT=/data/smb
+SMB_ADDRESS=192.168.1.10     # how scanners reach this machine (shown in Settings)
+SMB_BIND=192.168.1.10        # listen only on the LAN interface
+```
+
+The folders live in `STORAGE_DIR/smb` (`./_tmp/smb`), which `storage-init`
+creates for docifier's user. docifier and Samba share only that folder:
+docifier writes the logins to `smb/etc/accounts` (read-only for Samba), and the
+sidecar turns each into a Samba user with one share whenever the file changes;
+Samba sees only the shares (`smb/drop`), not the inboxes (`smb/inbox`). Notes:
+
+- **Port 445.** Most scanners can't use another port. It must be free on the
+  host: on macOS it is taken while File Sharing is on, on Linux by a Samba
+  installed on the host. Never expose it to the internet.
+- **Old scanners.** Samba accepts SMB 2.1 and newer with NTLMv2 logins. A
+  scanner that only speaks SMB1 or NTLMv1 needs `SMB_MIN_PROTOCOL=NT1` and/or
+  `SMB_NTLM_AUTH=yes` — both are insecure and apply to every share; check for a
+  firmware update first.
+- Scans are taken off the share by a check every second; on Linux docifier
+  also follows which files Samba has open (inotify), so a file is never moved
+  while the scanner still has it open.
 
 ## Prerequisites
 
@@ -269,7 +357,7 @@ sidecar, and starts docifier, all wired together.
 
 ```sh
 cp .env.example .env
-# edit .env: set DOCIFIER_USERS (see "Users and logging in") and DATA_DIR
+# edit .env: set DOCIFIER_USERS (see "Users and logging in")
 
 docker compose up -d
 ```
@@ -277,8 +365,8 @@ docker compose up -d
 **Every `$` in the hash must be written `$$` in `.env`** (Compose reads
 `$name` as a variable; an undoubled hash shows up as warnings like `The
 "argon2id" variable is not set` and docifier then refuses to start with a
-"password hash" error). The `/password` page shows the hash in this form
-under "Docker Compose".
+"password hash" error). The `/password` page shows the complete
+`username:hash` entry in this form under "Docker Compose / .env".
 
 To get the first hash, leave `DOCIFIER_USERS` empty for a moment, start
 docifier and open `http://localhost:8787/password`; or run
@@ -287,18 +375,26 @@ docifier and open `http://localhost:8787/password`; or run
 folder. Logs: `docker compose logs -f docifier`.
 
 Notes:
-- `DATA_DIR` (default `./data`) is mounted into the container; each user is
-  confined to `DATA_DIR/<username>` (`-local-root=/data/users/{user}`) and picks
-  their upload and archive folders inside it, e.g. their archive can be a
-  folder you copy or mount there. Users whose files are in ownCloud need none
-  of this. Bind-mounted host paths must be ones Docker Desktop is allowed to
-  share (Settings → Resources → File sharing on macOS/Windows).
+- Everything is stored in one host folder, `STORAGE_DIR` (default `./_tmp`
+  in the project folder); delete it to start from scratch:
+
+  | Folder | Contents |
+  |---|---|
+  | `db/` | the catalog, review queue, users' settings and the key for stored ownCloud passwords |
+  | `data/` | users' folders on the server |
+  | `smb/` | SMB scanner shares, inboxes and logins |
+  | `ollama/`, `ocr-models/` | the models (downloaded on first start) |
+
+  The one-shot `storage-init` service creates these folders on every
+  `docker compose up` and hands `db/`, `data/` and `smb/` to docifier's user
+  (UID 10001). Bind-mounted host paths must be ones Docker Desktop is allowed
+  to share (Settings → Resources → File sharing on macOS/Windows).
+- Each user is confined to `data/<username>` (`-local-root=/data/users/{user}`)
+  and picks their upload and archive folders inside it, e.g. their archive can
+  be a folder you copy or mount there. Users whose files are in ownCloud need
+  none of this.
 - A configuration file works as well as `DOCIFIER_USERS`: mount it (see the
   comment in `docker-compose.yml`) and pass `-config`.
-- The catalog, users' settings and the key for stored ownCloud passwords live
-  in a named volume (`docifier_db`) and Ollama's models in another
-  (`ollama_data`; the OCR weights in `ocr_models`), so `docker compose down`
-  (without `-v`) keeps them across restarts.
 - **macOS:** Docker Desktop cannot pass the GPU through to containers, so the
   bundled Ollama container runs on CPU only — noticeably slower. For real use
   on a Mac, install Ollama natively (https://ollama.com, uses Metal) and point
@@ -307,6 +403,18 @@ Notes:
 - **Linux with an NVIDIA GPU:** install the `nvidia-container-toolkit`, then
   uncomment the `deploy.resources` block under the `ollama` service in
   `docker-compose.yml`.
+- **Linux with an Intel GPU** (Arc, or the integrated graphics of Core Ultra
+  CPUs): add `docker-compose.intel.yml`, which runs OCR (PyTorch XPU) and
+  Ollama (Vulkan) on the GPU:
+  `docker compose -f docker-compose.yml -f docker-compose.intel.yml up -d --build`
+  (or set `COMPOSE_FILE=docker-compose.yml:docker-compose.intel.yml` in
+  `.env`). The host only needs the kernel's GPU driver (`ls /dev/dri`). If
+  the GPU doesn't work, OCR falls back to the CPU and says so in
+  `docker compose logs ocr`.
+- **OCR CPU settings:** the OCR service runs on the performance cores only
+  when the CPU mixes performance and efficiency cores (recent Intel CPUs),
+  which is faster than using all of them. Override with `OCR_CPUS` (`all` or
+  a list such as `0-5`) and `OCR_THREADS`; see `ocrservice/app.py`.
 - Put docifier behind an HTTPS reverse proxy (it sets `X-Forwarded-Proto`)
   if it is reachable beyond your own machine: logins and the password page
   send passwords to it.
@@ -324,7 +432,18 @@ upload/archive folders — is handed to the **first user** in the configuration
   problem and you pick them again (the archive is then re-indexed);
 - the Ollama host, OCR host and models are flags only now (they were editable
   in Settings); a value you had changed in the UI falls back to the flag's
-  default until you pass it.
+  default until you pass it;
+- data is no longer kept in named volumes but in `STORAGE_DIR` (`./_tmp`).
+  The old volumes (`docifier_db`, `ollama_data`, `ocr_models`) are not used
+  any more. To keep the old database, copy it over before the first start:
+
+  ```sh
+  mkdir -p _tmp/db
+  docker run --rm -v docifier_docifier_db:/from -v "$PWD/_tmp/db:/to" \
+    debian:bookworm-slim cp -a /from/. /to/
+  ```
+
+  then remove them: `docker volume rm docifier_docifier_db docifier_ollama_data docifier_ocr_models`.
 
 ## Published images
 
@@ -357,8 +476,11 @@ Then open `http://localhost:8787`, log in, and the setup wizard asks for your
 folders. Once the archive folder is known, docifier crawls it once to build
 the retrieval index (one embedding call per existing file — with a large
 archive this can take a while in the background, but it's a one-time cost;
-subsequent runs/re-scans only index new files). Then drop a PDF into the
-upload folder. Processing a
+subsequent runs/re-scans only index new files). Indexing goes breadth
+first: the newest document of every folder is read before any folder's
+second one, so every folder can be suggested early on, while the index is
+still filling in. Then drop a PDF into an
+input folder. Processing a
 document requires Ollama running locally with the configured models already
 pulled, and, for scanned PDFs, the OCR sidecar (see Prerequisites above) —
 the watcher and UI work fine without them, individual documents just land in
@@ -375,6 +497,9 @@ in another for hot-reloading UI development against the real API.
 |---|---|---|
 | `-config` | *(none)* | JSON configuration file with the users (env `DOCIFIER_CONFIG`) |
 | `-local-root` | *(none)* | Confine users' server-side folders to this directory; `/data/{user}` gives each user their own (env `DOCIFIER_LOCAL_ROOT`) |
+| `-smb-root` | *(none)* | Turn on SMB shares as input folders: the folder shared with the Samba sidecar (env `DOCIFIER_SMB_ROOT`, or `"smb_root"` in the file) |
+| `-smb-address` | *(browser's host)* | Server name or IP scanners reach Samba at, shown in Settings (env `DOCIFIER_SMB_ADDRESS`, or `"smb_address"`) |
+| `-smb-quiet` | `10s` | How long a closed scan must stay unchanged before it is taken off its share |
 | `-disable-password-helper` | off | Turn off the public `/password` page (env `DOCIFIER_DISABLE_PASSWORD_HELPER`) |
 | `-db` | `docifier.db` | SQLite catalog/state database path |
 | `-ollama-host` | `http://localhost:11434` | Local Ollama server |
@@ -389,7 +514,8 @@ in another for hot-reloading UI development against the real API.
 | `-max-dir-candidates` | `3` | Candidate destination folders offered for review |
 
 Besides the flags, these environment variables are read: `DOCIFIER_USERS`,
-`DOCIFIER_CONFIG`, `DOCIFIER_LOCAL_ROOT`, `DOCIFIER_DISABLE_PASSWORD_HELPER`
+`DOCIFIER_CONFIG`, `DOCIFIER_LOCAL_ROOT`, `DOCIFIER_SMB_ROOT`,
+`DOCIFIER_SMB_ADDRESS`, `DOCIFIER_DISABLE_PASSWORD_HELPER`
 and `DOCIFIER_SECRET_KEY` (protects stored ownCloud passwords; see above). A
 flag beats the environment, which beats the file.
 
@@ -400,11 +526,11 @@ flag beats the environment, which beats the file.
 Watcher → text extraction (text layer or OCR) → retrieval → date rating and
 filename suggestion → review → accept/reject/reprocess, with corrections
 feeding back into future suggestions, for several users with their own
-folders (on the server or in ownCloud). Not yet built:
+folders (on the server, in ownCloud, or SMB shares for scanners). Not yet built:
 
 - Managing users from the UI (accounts live in the configuration; changing
   them needs a restart) and password changes by the users themselves.
-- Other storage than a server folder or ownCloud/WebDAV (S3, Nextcloud-specific
+- Other storage than a server folder, ownCloud/WebDAV or SMB scanner shares (S3, Nextcloud-specific
   features, …; a plain WebDAV server may work but is untested).
 - Packaged installers (today it's `go build` per platform).
 - Anything beyond PDFs.

@@ -13,6 +13,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -20,7 +21,9 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
 
 	"docifier/internal/app"
 	"docifier/internal/auth"
@@ -28,6 +31,7 @@ import (
 	"docifier/internal/pipeline"
 	"docifier/internal/review"
 	"docifier/internal/secret"
+	"docifier/internal/smb"
 	"docifier/internal/store"
 )
 
@@ -51,7 +55,12 @@ func main() {
 
 	db, err := store.Open(cfg.DBPath)
 	if err != nil {
-		log.Fatalf("open database: %v", err)
+		log.Printf("open database: %v", err)
+		var nw *store.NotWritableError
+		if errors.As(err, &nw) {
+			logNotWritableHint(nw)
+		}
+		os.Exit(1)
 	}
 	defer db.Close()
 
@@ -67,6 +76,18 @@ func main() {
 		log.Fatalf("secret key: %v", err)
 	}
 
+	// SMB scanner folders, if turned on: logins for the Samba sidecar, and
+	// the mover that takes every finished scan off its share at once.
+	var smbService *smb.Service
+	if cfg.SMBRoot != "" {
+		smbService, err = smb.New(smb.Options{Root: cfg.SMBRoot, Quiet: cfg.SMBQuiet, DB: db, Box: box})
+		if err != nil {
+			log.Fatalf("SMB scanner folders: %v", err)
+		}
+		go smbService.Run(context.Background())
+		log.Printf("SMB scanner folders are on (%s, quiet period %s)", smbService.Root(), cfg.SMBQuiet)
+	}
+
 	a, err := app.New(db, app.Options{
 		Models: app.Models{
 			OllamaHost:  cfg.OllamaHost,
@@ -78,6 +99,7 @@ func main() {
 		RenderDPI: cfg.RenderDPI,
 		LocalRoot: cfg.LocalRoot,
 		Box:       box,
+		SMB:       smbService,
 	})
 	if err != nil {
 		log.Fatalf("initialize app: %v", err)
@@ -108,12 +130,34 @@ func main() {
 	}
 
 	srv := &review.Server{
-		App:  a,
-		Auth: auth.New(users, auth.Options{DisablePasswordHelper: cfg.DisablePasswordHelper}),
+		App:        a,
+		SMBAddress: cfg.SMBAddress,
+		Auth:       auth.New(users, auth.Options{DisablePasswordHelper: cfg.DisablePasswordHelper}),
 	}
 	log.Printf("web UI listening on %s", webURL(cfg.HTTPAddr))
 	if err := http.ListenAndServe(cfg.HTTPAddr, srv.Handler()); err != nil {
 		log.Fatalf("http server: %v", err)
+	}
+}
+
+// logNotWritableHint explains how to fix a database docifier cannot
+// write. The usual cause in Docker is a folder created by Docker itself, or
+// by an older image that ran as root: its files belong to root, and the
+// current image runs as an unprivileged user.
+func logNotWritableHint(nw *store.NotWritableError) {
+	if errors.Is(nw.Err, syscall.EROFS) {
+		log.Printf("hint: mount the database folder read-write (remove \":ro\" from its volume)")
+		return
+	}
+	dir := nw.Path
+	if !nw.IsDir {
+		dir = filepath.Dir(dir)
+	}
+	uid, gid := os.Getuid(), os.Getgid()
+	log.Printf("hint: the database folder and the files in it must belong to uid %d and be writable by it: chown -R %d:%d %s && chmod -R u+rwX %s", uid, uid, gid, dir, dir)
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		log.Printf("hint: in Docker this usually means the folder was created as root (by Docker, or by an older docifier image). Fix it once from the folder with docker-compose.yml:")
+		log.Printf("hint:   docker compose run --rm --no-deps --user root --cap-add CHOWN --entrypoint chown docifier -R %d:%d %s", uid, gid, dir)
 	}
 }
 

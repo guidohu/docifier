@@ -20,6 +20,7 @@ import (
 	"docifier/internal/ocr"
 	"docifier/internal/ollama"
 	"docifier/internal/secret"
+	"docifier/internal/smb"
 	"docifier/internal/storage"
 	"docifier/internal/store"
 	"docifier/internal/watcher"
@@ -50,6 +51,11 @@ type Options struct {
 
 	// Box encrypts stored ownCloud credentials.
 	Box *secret.Box
+
+	// SMB, if set, lets users add upload folders that scanners reach over
+	// SMB (each with its own login, served by the Samba sidecar). Nil means
+	// SMB folders are not offered.
+	SMB *smb.Service
 }
 
 type App struct {
@@ -114,6 +120,7 @@ func (a *App) Client() *ollama.Client { return a.client }
 func (a *App) OCRClient() *ocr.Client { return a.ocrClient }
 func (a *App) MaxPages() int          { return a.opts.MaxPages }
 func (a *App) RenderDPI() float64     { return a.opts.RenderDPI }
+func (a *App) SMB() *smb.Service      { return a.opts.SMB }
 
 // UserPlaceholder in Options.LocalRoot stands for the username.
 const UserPlaceholder = "{user}"
@@ -155,6 +162,7 @@ func (a *App) User(name string) *UserState {
 		return u
 	}
 	u := &UserState{app: a, name: name, Tracker: &index.Tracker{}}
+	u.Tracker.Completed = u.forgetPause
 	if s, err := a.DB.GetUserSettings(name); err != nil {
 		log.Printf("load settings of %s: %v", name, err)
 	} else {
@@ -241,9 +249,9 @@ const maxFolders = 10
 func SetupWarning(s store.UserSettings) string {
 	switch {
 	case len(s.Uploads) == 0 && len(s.Archives) == 0:
-		return "No upload or archive folders are set up yet, so nothing will be processed. Add at least one upload folder and one archive folder."
+		return "No input or archive folders are set up yet, so nothing will be processed. Add at least one input folder and one archive folder."
 	case len(s.Uploads) == 0:
-		return "No upload folder is set up yet, so nothing will be processed. Add at least one upload folder. (Your archive is indexed already.)"
+		return "No input folder is set up yet, so nothing will be processed. Add at least one input folder. (Your archive is indexed already.)"
 	case len(s.Archives) == 0:
 		return "No archive folder is set up yet, so nothing will be processed. Add at least one archive folder."
 	}
@@ -284,6 +292,9 @@ func folderRefs(list []store.Folder, conn storage.Conn) []storage.MountRef {
 
 // folderIdentity is what a folder is, independent of its name.
 func folderIdentity(f store.Folder, conn storage.Conn) string {
+	if f.Kind == storage.KindSMB {
+		return "smb:" + f.Path
+	}
 	if f.Kind == storage.KindOwnCloud {
 		if d, err := storage.NewDAV(conn, f.Path); err == nil {
 			return d.Identity()
@@ -359,14 +370,14 @@ func (u *UserState) openFolders() {
 		for i, f := range list {
 			fs, err := u.app.openFolder(u.name, f.Kind, f.Path, conn)
 			if err != nil {
-				errs = append(errs, fmt.Sprintf("%s folder %q: %v", role, names[i], err))
+				errs = append(errs, fmt.Sprintf("%s folder %q: %v", roleName(role), names[i], err))
 				continue
 			}
 			opened[i] = fs
 		}
 		t, err := tree(names, opened, len(list))
 		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s folders: %v", role, err))
+			errs = append(errs, fmt.Sprintf("%s folders: %v", roleName(role), err))
 		}
 		return t
 	}
@@ -379,6 +390,9 @@ func (u *UserState) openFolders() {
 
 // openFolder opens one configured folder, enforcing LocalRoot.
 func (a *App) openFolder(user, kind, folder string, conn storage.Conn) (storage.FS, error) {
+	if kind == storage.KindSMB {
+		return a.openSMB(user, folder)
+	}
 	if kind == storage.KindLocal {
 		abs, err := a.checkLocal(user, folder)
 		if err != nil {
@@ -399,6 +413,11 @@ func (a *App) checkLocal(user, folder string) (string, error) {
 	abs, err := filepath.Abs(folder)
 	if err != nil {
 		return "", err
+	}
+	// The SMB shares and inboxes hold every user's scans; none of it may be
+	// chosen as a folder on the server, whatever the local root.
+	if a.opts.SMB != nil && within(a.opts.SMB.Root(), resolveExisting(abs)) {
+		return "", errors.New("this folder belongs to docifier's SMB shares and can't be chosen")
 	}
 	root, err := a.LocalRootFor(user)
 	if err != nil {
@@ -453,25 +472,135 @@ func (u *UserState) start() {
 	// Scans are only processed once there are folders of both kinds; an
 	// archive is indexed as soon as there is one.
 	u.reconcileWatcher()
-	u.SyncArchive()
+	u.autoIndex()
 }
 
-// SyncArchive starts a background re-index of the user's archive unless one
-// is already running or no archive is set up. It's how both an archive
-// change and the review UI's "index missing" button trigger indexing.
+// autoIndex indexes what is missing from the archive, as the app does on
+// its own (at start and when the archive changes) — unless the user stopped
+// indexing, in which case it only lists the archive, so they can see what
+// is not indexed and start it again, or paused it, in which case the run is
+// started again paused, waiting for them to resume it.
+func (u *UserState) autoIndex() {
+	st, err := u.app.DB.IndexStopped(u.name)
+	if err != nil {
+		log.Printf("user %s: read index state: %v", u.name, err)
+	}
+	switch {
+	case st.Stopped:
+		u.ScanArchive()
+	case st.Paused:
+		mode := index.Missing
+		if st.Full {
+			mode = index.Full
+		}
+		u.startIndexPaused(mode)
+	default:
+		u.startIndex(index.Missing)
+	}
+}
+
+// SyncArchive starts a background index of what is missing from the user's
+// archive unless a run is already going or no archive is set up. It is the
+// user starting it (the review UI's "index missing" button), so a stop they
+// made earlier no longer holds.
 func (u *UserState) SyncArchive() bool {
 	return u.IndexArchive(index.Missing)
 }
 
 // IndexArchive starts a background run in the given mode, unless one is
-// already running or no archive is set up.
+// already running or no archive is set up. It is the user starting it, so a
+// stop they made earlier no longer holds.
 func (u *UserState) IndexArchive(mode index.Mode) bool {
+	if err := u.app.DB.ClearIndexStopped(u.name); err != nil {
+		log.Printf("user %s: clear index state: %v", u.name, err)
+	}
+	return u.startIndex(mode)
+}
+
+// StopIndexing ends the running indexing and remembers that the user
+// stopped it, so it is not started again on its own — not even after a
+// restart — until they start it themselves.
+func (u *UserState) StopIndexing() error {
+	stopped, mode := u.Tracker.Stop()
+	if !stopped {
+		return nil
+	}
+	if err := u.app.DB.SetIndexStopped(u.name, mode == index.Full); err != nil {
+		return fmt.Errorf("remember stopped indexing: %w", err)
+	}
+	return nil
+}
+
+// PauseIndexing holds the running indexing and remembers that the user
+// paused it, so that after a restart it is started again paused.
+func (u *UserState) PauseIndexing() error {
+	if !u.Tracker.Pause() {
+		return nil
+	}
+	if err := u.app.DB.SetIndexPaused(u.name, u.Tracker.Snapshot().Mode == index.Full); err != nil {
+		return fmt.Errorf("remember paused indexing: %w", err)
+	}
+	return nil
+}
+
+// ResumeIndexing lets a paused indexing carry on and forgets the pause.
+func (u *UserState) ResumeIndexing() error {
+	if !u.Tracker.Resume() {
+		return nil
+	}
+	if err := u.app.DB.ClearIndexStopped(u.name); err != nil {
+		return fmt.Errorf("forget paused indexing: %w", err)
+	}
+	return nil
+}
+
+// forgetPause drops a remembered pause once a run went through to the end
+// (a pause asked for while its last document was read never took hold).
+func (u *UserState) forgetPause() {
+	st, err := u.app.DB.IndexStopped(u.name)
+	if err != nil {
+		log.Printf("user %s: read index state: %v", u.name, err)
+		return
+	}
+	if st.Paused {
+		if err := u.app.DB.ClearIndexStopped(u.name); err != nil {
+			log.Printf("user %s: clear index state: %v", u.name, err)
+		}
+	}
+}
+
+func (u *UserState) startIndex(mode index.Mode) bool {
+	return u.startRun(mode, false)
+}
+
+func (u *UserState) startIndexPaused(mode index.Mode) bool {
+	return u.startRun(mode, true)
+}
+
+func (u *UserState) startRun(mode index.Mode, paused bool) bool {
 	archive := u.Archive()
 	if archive == nil {
 		return false
 	}
 	m := u.app.opts.Models
-	return u.Tracker.StartMode(mode, u.app.DB, u.name, u.app.client, u.app.ocrClient, m.EmbedModel, u.app.opts.MaxPages, u.app.opts.RenderDPI, archive)
+	start := u.Tracker.StartMode
+	if paused {
+		start = u.Tracker.StartModePaused
+	}
+	return start(mode, u.app.DB, u.name, u.app.client, u.app.ocrClient, m.EmbedModel, u.app.opts.MaxPages, u.app.opts.RenderDPI, archive)
+}
+
+// PurgeIndex forgets everything indexed from the user's archive and starts
+// indexing it again from scratch (when an archive is set up). A running
+// indexing, even a paused one, is stopped first. Until the new run has read
+// the archive again, suggestions have nothing to compare new documents with.
+func (u *UserState) PurgeIndex() error {
+	u.Tracker.Stop()
+	if err := u.app.DB.ClearCatalog(u.name); err != nil {
+		return fmt.Errorf("purge index: %w", err)
+	}
+	u.SyncArchive()
+	return nil
 }
 
 // ScanArchive lists the user's archive in the background to update how many
@@ -554,7 +683,17 @@ type SettingsInput struct {
 	OwnCloudPassword string
 }
 
-func validKind(k string) bool { return k == storage.KindLocal || k == storage.KindOwnCloud }
+// validKind reports whether a folder of kind k may be used in role: SMB
+// folders are only for uploads, and only when the server offers them.
+func (a *App) validKind(role, k string) bool {
+	switch k {
+	case storage.KindLocal, storage.KindOwnCloud:
+		return true
+	case storage.KindSMB:
+		return role == "upload" && a.opts.SMB != nil
+	}
+	return false
+}
 
 // resolveConn builds the ownCloud connection for a submitted form. A blank
 // password keeps the stored one only while URL and username are unchanged,
@@ -577,15 +716,16 @@ func (a *App) resolveConn(stored store.UserSettings, url, user, password string)
 
 // checkFolderList validates one list of submitted folders and returns them
 // as stored folders with their final names.
-func checkFolderList(role string, in []FolderInput) ([]store.Folder, error) {
+func (a *App) checkFolderList(role string, in []FolderInput) ([]store.Folder, error) {
 	// A row with no path is "no folder yet", not a folder: it is skipped, so a
 	// form with blank rows (or none) just means nothing is set up for that
 	// kind, and nothing is processed until both kinds have a folder. The top
-	// of an ownCloud account is written "/".
+	// of an ownCloud account is written "/". An SMB row is the exception: its
+	// path is its account, which a new one only gets when it is saved.
 	var rows []FolderInput
 	for _, f := range in {
 		f.Kind, f.Path, f.Name = strings.TrimSpace(f.Kind), strings.TrimSpace(f.Path), strings.TrimSpace(f.Name)
-		if f.Path != "" {
+		if f.Path != "" || f.Kind == storage.KindSMB {
 			rows = append(rows, f)
 		}
 	}
@@ -593,20 +733,31 @@ func checkFolderList(role string, in []FolderInput) ([]store.Folder, error) {
 		return nil, nil
 	}
 	if len(rows) > maxFolders {
-		return nil, fmt.Errorf("at most %d %s folders", maxFolders, role)
+		return nil, fmt.Errorf("at most %d %s folders", maxFolders, roleName(role))
 	}
 	named := make([]storage.NamedFolder, len(rows))
 	out := make([]store.Folder, len(rows))
 	for i, f := range rows {
-		if !validKind(f.Kind) {
-			return nil, fmt.Errorf("%s folder %d: choose whether it is on the server or in ownCloud", role, i+1)
+		if !a.validKind(role, f.Kind) {
+			if f.Kind == storage.KindSMB && role == "upload" {
+				return nil, fmt.Errorf("%s folder %d: SMB shares are not enabled on this server", roleName(role), i+1)
+			}
+			return nil, fmt.Errorf("%s folder %d: choose whether it is on the server or in ownCloud", roleName(role), i+1)
 		}
 		named[i] = storage.NamedFolder{Name: f.Name, Path: f.Path}
+		if f.Kind == storage.KindSMB {
+			// Named "Scanner" unless given a name (the account isn't a name
+			// anyone would choose).
+			named[i].Path = "Scanner"
+			if f.Path != "" && !smb.ValidAccount(f.Path) {
+				return nil, fmt.Errorf("%s folder %d: unknown SMB folder %q", roleName(role), i+1, f.Path)
+			}
+		}
 		out[i] = store.Folder{Kind: f.Kind, Path: f.Path}
 	}
 	names, err := storage.MountNames(named)
 	if err != nil {
-		return nil, fmt.Errorf("%s folders: %w", role, err)
+		return nil, fmt.Errorf("%s folders: %w", roleName(role), err)
 	}
 	for i := range out {
 		out[i].Name = names[i]
@@ -623,16 +774,44 @@ func checkFolderList(role string, in []FolderInput) ([]store.Folder, error) {
 // watcher restarts if the upload folders changed, and the archive is indexed
 // again for anything new.
 func (a *App) UpdateSettings(ctx context.Context, user string, in SettingsInput) (store.UserSettings, error) {
+	next, _, err := a.UpdateSettingsWithLogins(ctx, user, in)
+	return next, err
+}
+
+// SMBLogin is the login of an SMB folder that was just created: the
+// password is only known now, and is shown to the user once.
+type SMBLogin struct {
+	Folder   string // the folder's name
+	Account  string // SMB username and share name
+	Password string
+}
+
+// UpdateSettingsWithLogins is UpdateSettings, and also returns the logins of
+// the SMB folders the save created.
+func (a *App) UpdateSettingsWithLogins(ctx context.Context, user string, in SettingsInput) (_ store.UserSettings, _ []SMBLogin, err error) {
 	u := a.User(user)
 	cur := u.Settings()
 
-	uploads, err := checkFolderList("upload", in.Uploads)
+	uploads, err := a.checkFolderList("upload", in.Uploads)
 	if err != nil {
-		return cur, err
+		return cur, nil, err
 	}
-	archives, err := checkFolderList("archive", in.Archives)
+	archives, err := a.checkFolderList("archive", in.Archives)
 	if err != nil {
-		return cur, err
+		return cur, nil, err
+	}
+
+	// SMB folders: one already saved must be this user's; a new one (no
+	// account yet) gets its account once everything else has been checked,
+	// so a form that fails leaves no login behind. Removing one is refused
+	// while scans from it are still waiting for review.
+	newSMB, err := a.checkSMBFolders(user, uploads)
+	if err != nil {
+		return cur, nil, err
+	}
+	removedSMB := removedSMBAccounts(cur.Uploads, uploads)
+	if err := a.checkSMBRemovable(user, cur.Uploads, removedSMB); err != nil {
+		return cur, nil, err
 	}
 
 	usesOwnCloud := false
@@ -648,18 +827,18 @@ func (a *App) UpdateSettings(ctx context.Context, user string, in SettingsInput)
 	if wantsConn {
 		conn, err = a.resolveConn(cur, in.OwnCloudURL, in.OwnCloudUser, in.OwnCloudPassword)
 		if err != nil {
-			return cur, err
+			return cur, nil, err
 		}
 		if conn.URL == "" || conn.Username == "" || conn.Password == "" {
-			return cur, errors.New("enter the ownCloud URL, username and app password")
+			return cur, nil, errors.New("enter the ownCloud URL, username and app password")
 		}
 		if !usesOwnCloud {
 			root, err := storage.NewDAV(conn, "")
 			if err != nil {
-				return cur, err
+				return cur, nil, err
 			}
 			if err := root.Ping(ctx); err != nil {
-				return cur, fmt.Errorf("ownCloud: %w", err)
+				return cur, nil, fmt.Errorf("ownCloud: %w", err)
 			}
 		}
 	}
@@ -667,9 +846,12 @@ func (a *App) UpdateSettings(ctx context.Context, user string, in SettingsInput)
 	prepare := func(role string, list []store.Folder, prep func(context.Context, string, string, string, storage.Conn) (storage.FS, error)) (map[int]storage.FS, error) {
 		opened := map[int]storage.FS{}
 		for i, f := range list {
+			if f.Kind == storage.KindSMB && f.Path == "" {
+				continue // a new SMB folder: opened once its account exists
+			}
 			fs, err := prep(ctx, user, f.Kind, f.Path, conn)
 			if err != nil {
-				return nil, fmt.Errorf("%s folder %q: %w", role, f.Name, err)
+				return nil, fmt.Errorf("%s folder %q: %w", roleName(role), f.Name, err)
 			}
 			opened[i] = fs
 		}
@@ -677,30 +859,47 @@ func (a *App) UpdateSettings(ctx context.Context, user string, in SettingsInput)
 	}
 	upFS, err := prepare("upload", uploads, a.prepareUpload)
 	if err != nil {
-		return cur, err
+		return cur, nil, err
 	}
 	arFS, err := prepare("archive", archives, a.prepareArchive)
 	if err != nil {
-		return cur, err
+		return cur, nil, err
 	}
 	if err := checkOverlaps(uploads, upFS, archives, arFS); err != nil {
-		return cur, err
+		return cur, nil, err
+	}
+
+	// Everything checks out: create the logins of new SMB folders. Should
+	// anything still fail before the settings are saved, they are removed
+	// again.
+	logins, created, err := a.createSMBFolders(user, uploads, newSMB, upFS)
+	defer func() {
+		if err != nil {
+			for _, account := range created {
+				if rerr := a.opts.SMB.Remove(account); rerr != nil {
+					log.Printf("remove SMB account %s after a failed save: %v", account, rerr)
+				}
+			}
+		}
+	}()
+	if err != nil {
+		return cur, nil, err
 	}
 
 	upTree, err := tree(names(uploads), upFS, len(uploads))
 	if err != nil {
-		return cur, err
+		return cur, nil, err
 	}
 	arTree, err := tree(names(archives), arFS, len(archives))
 	if err != nil {
-		return cur, err
+		return cur, nil, err
 	}
 
 	next := store.UserSettings{Uploads: uploads, Archives: archives}
 	if wantsConn {
 		enc, err := a.opts.Box.Seal(conn.Password)
 		if err != nil {
-			return cur, err
+			return cur, nil, err
 		}
 		next.OwnCloudURL, next.OwnCloudUser, next.OwnCloudPasswordEnc = conn.URL, conn.Username, enc
 	}
@@ -714,7 +913,7 @@ func (a *App) UpdateSettings(ctx context.Context, user string, in SettingsInput)
 	// Save the new paths in the database first, so a failure leaves the old
 	// settings and the old paths consistent with each other.
 	if err := a.DB.SaveUserSettings(user, next); err != nil {
-		return cur, fmt.Errorf("save settings: %w", err)
+		return cur, nil, fmt.Errorf("save settings: %w", err)
 	}
 	// Each side is re-mapped only if there was something before to map from
 	// (a user who has only just chosen their first folders has nothing stored).
@@ -755,9 +954,25 @@ func (a *App) UpdateSettings(ctx context.Context, user string, in SettingsInput)
 	if archivesChanged || (credsChanged && containsKind(next.Archives, storage.KindOwnCloud)) {
 		// A run (even a paused one) still works on the old archive.
 		u.Tracker.Stop()
-		u.SyncArchive()
+		u.autoIndex()
 	}
-	return next, nil
+	// Removed SMB folders: the queue items from them are gone with the
+	// re-mapping above; now their logins, shares and inboxes go too.
+	for _, account := range removedSMB {
+		if rerr := a.opts.SMB.Remove(account); rerr != nil {
+			log.Printf("remove SMB account %s of %s: %v", account, user, rerr)
+		}
+	}
+	return next, logins, nil
+}
+
+// roleName is what a folder list is called in messages: the upload folders
+// are the "input folders" in the UI.
+func roleName(role string) string {
+	if role == "upload" {
+		return "input"
+	}
+	return role
 }
 
 func names(list []store.Folder) []string {
@@ -783,10 +998,16 @@ func containsKind(list []store.Folder, kind string) bool {
 //     would be indexed as already filed);
 //   - archive folders inside one another (their files would be indexed twice).
 func checkOverlaps(uploads []store.Folder, upFS map[int]storage.FS, archives []store.Folder, arFS map[int]storage.FS) error {
+	// A new SMB folder isn't open yet (it has no account), and can't be the
+	// same as anything else.
+	opened := func(m map[int]storage.FS, i int) bool { return m[i] != nil }
 	for i := range uploads {
 		for j := i + 1; j < len(uploads); j++ {
+			if !opened(upFS, i) || !opened(upFS, j) {
+				continue
+			}
 			if upFS[i].Identity() == upFS[j].Identity() {
-				return fmt.Errorf("the upload folders %q and %q are the same folder", uploads[i].Name, uploads[j].Name)
+				return fmt.Errorf("the input folders %q and %q are the same folder", uploads[i].Name, uploads[j].Name)
 			}
 		}
 	}
@@ -799,9 +1020,12 @@ func checkOverlaps(uploads []store.Folder, upFS map[int]storage.FS, archives []s
 		}
 	}
 	for i := range uploads {
+		if !opened(upFS, i) {
+			continue
+		}
 		for j := range archives {
 			if inside(upFS[i].Identity(), arFS[j].Identity()) {
-				return fmt.Errorf("the upload folder %q must not be the archive folder %q or inside it: new scans would be indexed as already filed", uploads[i].Name, archives[j].Name)
+				return fmt.Errorf("the input folder %q must not be the archive folder %q or inside it: new documents would be indexed as already filed", uploads[i].Name, archives[j].Name)
 			}
 		}
 	}
@@ -810,6 +1034,9 @@ func checkOverlaps(uploads []store.Folder, upFS map[int]storage.FS, archives []s
 
 // prepareUpload opens an upload folder, creating it if it doesn't exist.
 func (a *App) prepareUpload(ctx context.Context, user, kind, folder string, conn storage.Conn) (storage.FS, error) {
+	if kind == storage.KindSMB {
+		return a.openSMB(user, folder)
+	}
 	if kind == storage.KindLocal {
 		abs, err := a.checkLocal(user, folder)
 		if err != nil {
@@ -901,6 +1128,55 @@ func (a *App) Browse(ctx context.Context, user string, in BrowseInput) (BrowseRe
 		return browseTree(ctx, func() (storage.FS, error) { return storage.NewDAV(conn, "") }, strings.Trim(in.Path, "/"), "")
 	}
 	return BrowseResult{}, errors.New("unknown storage kind")
+}
+
+// MakeFolder creates a folder called name inside the folder in.Path, on the
+// server or in ownCloud like Browse (and with the same confinement), and
+// returns its path as Browse lists it. It refuses a name that is already
+// taken, so a typo doesn't silently pick an existing folder.
+func (a *App) MakeFolder(ctx context.Context, user string, in BrowseInput, name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") || storage.IsHidden(name) {
+		return "", errors.New("enter a folder name without slashes that doesn't start with a dot")
+	}
+	parent, err := a.Browse(ctx, user, in)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range parent.Entries {
+		if strings.EqualFold(e.Name, name) {
+			return "", fmt.Errorf("a folder called %q already exists here", e.Name)
+		}
+	}
+	switch in.Kind {
+	case storage.KindLocal:
+		abs, err := a.checkLocal(user, filepath.Join(parent.Path, name))
+		if err != nil {
+			return "", err
+		}
+		if err := os.Mkdir(abs, 0o755); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return "", fmt.Errorf("%q already exists here", name)
+			}
+			return "", err
+		}
+		return abs, nil
+	case storage.KindOwnCloud:
+		conn, err := a.resolveConn(a.User(user).Settings(), in.OwnCloudURL, in.OwnCloudUser, in.OwnCloudPassword)
+		if err != nil {
+			return "", err
+		}
+		root, err := storage.NewDAV(conn, "")
+		if err != nil {
+			return "", err
+		}
+		rel := storage.Join(parent.Path, name)
+		if err := root.MkdirAll(ctx, rel); err != nil {
+			return "", err
+		}
+		return rel, nil
+	}
+	return "", errors.New("unknown storage kind")
 }
 
 func (a *App) browseLocal(ctx context.Context, user, reqPath string) (BrowseResult, error) {

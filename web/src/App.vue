@@ -34,7 +34,9 @@ async function doLogout() {
 <template>
   <div class="shell">
     <header class="topbar">
-      <div class="topbar-inner" :class="{ wide: route.meta.wide }">
+      <!-- The same width on every page, so the logo and the account stay put;
+           only the page content below gets wider where it needs to. -->
+      <div class="topbar-inner">
         <div class="brand">
           <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true">
             <rect width="32" height="32" rx="7" fill="var(--accent)" />
@@ -85,16 +87,20 @@ async function doLogout() {
   max-width: 880px;
   margin: 0 auto;
   padding: 0.9rem 1.5rem;
-  display: flex;
+  /* Brand left, nav centred, account right — whatever their widths. */
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  justify-content: space-between;
+  gap: 1rem;
 }
 
 .account {
+  grid-column: 3;
+  justify-self: end;
   display: flex;
   align-items: center;
   gap: 0.6rem;
-  margin-left: 1rem;
+  min-width: 0;
 }
 
 .username {
@@ -104,10 +110,6 @@ async function doLogout() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.topbar-inner.wide {
-  max-width: 1500px;
 }
 
 .brand {
@@ -125,6 +127,7 @@ nav {
 }
 
 .nav-link {
+  white-space: nowrap;
   padding: 0.4rem 0.75rem;
   border-radius: var(--radius-sm);
   font-size: 0.88rem;
@@ -139,9 +142,34 @@ nav {
   color: var(--text);
 }
 
-.nav-link.router-link-exact-active {
+.nav-link.router-link-active {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+/* On a phone: brand and account on top, the nav on a row of its own. */
+@media (max-width: 640px) {
+  .topbar-inner {
+    grid-template-columns: 1fr auto;
+    grid-template-areas:
+      'brand account'
+      'nav nav';
+    row-gap: 0.55rem;
+    padding: 0.7rem 1rem;
+  }
+
+  .brand {
+    grid-area: brand;
+  }
+
+  nav {
+    grid-area: nav;
+    justify-content: center;
+  }
+
+  .account {
+    grid-area: account;
+  }
 }
 
 main.container {

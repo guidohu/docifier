@@ -103,8 +103,42 @@ CREATE TABLE IF NOT EXISTS user_folders (
 	PRIMARY KEY (username, role, position)
 );
 
+-- Indexing a user stopped, so it is not started again on its own (when the
+-- app restarts or the archive changes) until they start it themselves. A
+-- row exists only while indexing is stopped; mode is "missing" or "full".
+CREATE TABLE IF NOT EXISTS index_state (
+	username    TEXT PRIMARY KEY,
+	mode        TEXT NOT NULL DEFAULT 'missing',
+	stopped_at  DATETIME NOT NULL, -- when it was stopped (or paused)
+	state       TEXT NOT NULL DEFAULT 'stopped' -- 'stopped' or 'paused'
+);
+
+-- SMB logins for scanners: one per SMB upload folder, owned by one user.
+-- The account name is also the share name; nt_hash_enc is the NT hash of its
+-- password (what Samba needs), encrypted with the secret box. The password
+-- itself is never stored.
+CREATE TABLE IF NOT EXISTS smb_accounts (
+	account      TEXT PRIMARY KEY,
+	username     TEXT NOT NULL,
+	nt_hash_enc  TEXT NOT NULL,
+	created_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
 -- The single-user settings table of earlier versions; only read once, to
 -- hand its folders to the first user (see AdoptLegacyData).
+CREATE TABLE IF NOT EXISTS processing_stats (
+	username     TEXT NOT NULL,
+	kind         TEXT NOT NULL,
+	path         TEXT NOT NULL,
+	dir          TEXT NOT NULL,
+	started_at   TEXT NOT NULL,
+	total_ms     INTEGER NOT NULL,
+	pages        INTEGER NOT NULL DEFAULT 0,
+	ocr_pages    INTEGER NOT NULL DEFAULT 0,
+	steps_json   TEXT NOT NULL,
+	PRIMARY KEY (username, kind, path)
+);
+
 CREATE TABLE IF NOT EXISTS settings (
 	id            INTEGER PRIMARY KEY CHECK (id = 1),
 	upload_dir    TEXT NOT NULL DEFAULT '',
@@ -130,6 +164,10 @@ const pendingColumns = `source_path, extracted_text, doc_type, doc_date, summary
 const catalogColumns = `path, dir, filename, doc_type, content_text, embedding, embedding_source, indexed_at`
 
 func Open(path string) (*DB, error) {
+	if err := checkWritable(path); err != nil {
+		return nil, err
+	}
+
 	// A single connection avoids SQLITE_BUSY from concurrent writers; the
 	// app's throughput is low, so serializing is fine.
 	db, err := sql.Open("sqlite3", path+"?_journal_mode=WAL&_busy_timeout=5000")
@@ -172,6 +210,7 @@ func Open(path string) (*DB, error) {
 		`ALTER TABLE corrections ADD COLUMN username TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE pending ADD COLUMN accepted_path TEXT`,
 		`ALTER TABLE pending ADD COLUMN correction_id INTEGER`,
+		`ALTER TABLE index_state ADD COLUMN state TEXT NOT NULL DEFAULT 'stopped'`,
 	} {
 		if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fail("migrate (%s): %w", stmt, err)
@@ -182,6 +221,7 @@ func Open(path string) (*DB, error) {
 		`CREATE INDEX IF NOT EXISTS idx_pending_user_status ON pending (username, status)`,
 		`CREATE INDEX IF NOT EXISTS idx_catalog_user ON catalog (username)`,
 		`CREATE INDEX IF NOT EXISTS idx_corrections_user ON corrections (username)`,
+		`CREATE INDEX IF NOT EXISTS idx_processing_stats_dir ON processing_stats (username, kind, dir)`,
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			return fail("create index: %w", err)
@@ -307,6 +347,19 @@ func (d *DB) CatalogCount(user string) (int, error) {
 	return n, err
 }
 
+// CatalogSize is how many bytes the user's index holds: the paths, read
+// text and embeddings of their catalog entries (SQLite's own page and
+// b-tree overhead is not counted, so the file on disk is somewhat larger).
+func (d *DB) CatalogSize(user string) (int64, error) {
+	var n int64
+	err := d.QueryRow(`SELECT COALESCE(SUM(
+		LENGTH(CAST(path AS BLOB)) + LENGTH(CAST(dir AS BLOB)) + LENGTH(CAST(filename AS BLOB)) +
+		COALESCE(LENGTH(CAST(doc_type AS BLOB)), 0) + COALESCE(LENGTH(CAST(content_text AS BLOB)), 0) +
+		COALESCE(LENGTH(embedding), 0) + LENGTH(CAST(embedding_source AS BLOB))
+	), 0) FROM catalog WHERE username = ?`, user).Scan(&n)
+	return n, err
+}
+
 func (d *DB) CatalogHasPath(user, path string) (bool, error) {
 	var n int
 	err := d.QueryRow(`SELECT COUNT(1) FROM catalog WHERE username = ? AND path = ?`, user, path).Scan(&n)
@@ -406,6 +459,61 @@ func (d *DB) DeleteCatalogPaths(user string, paths []string) error {
 func (d *DB) ClearCatalog(user string) error {
 	_, err := d.Exec(`DELETE FROM catalog WHERE username = ?`, user)
 	return err
+}
+
+// --- index state ---
+
+// IndexStop is a user's stopped — or paused — indexing.
+type IndexStop struct {
+	Stopped bool
+	Paused  bool // the run was paused, not stopped: it is started again paused
+	Full    bool // the stopped (or paused) run was re-indexing everything
+	At      time.Time
+}
+
+// SetIndexStopped records that the user stopped indexing (a full re-index if
+// full), so it is not restarted on its own.
+func (d *DB) SetIndexStopped(user string, full bool) error {
+	return d.setIndexState(user, "stopped", full)
+}
+
+// SetIndexPaused records that the user paused indexing (a full re-index if
+// full), so that after a restart it is started again paused, not running.
+func (d *DB) SetIndexPaused(user string, full bool) error {
+	return d.setIndexState(user, "paused", full)
+}
+
+func (d *DB) setIndexState(user, state string, full bool) error {
+	mode := "missing"
+	if full {
+		mode = "full"
+	}
+	_, err := d.Exec(`INSERT INTO index_state (username, mode, stopped_at, state) VALUES (?, ?, ?, ?)
+		ON CONFLICT(username) DO UPDATE SET mode = excluded.mode, stopped_at = excluded.stopped_at, state = excluded.state`,
+		user, mode, time.Now().UTC(), state)
+	return err
+}
+
+// ClearIndexStopped forgets a stop or a pause, once the user starts (or
+// resumes) indexing again.
+func (d *DB) ClearIndexStopped(user string) error {
+	_, err := d.Exec(`DELETE FROM index_state WHERE username = ?`, user)
+	return err
+}
+
+// IndexStopped says whether the user's indexing is stopped or paused.
+func (d *DB) IndexStopped(user string) (IndexStop, error) {
+	var mode, state string
+	var at time.Time
+	err := d.QueryRow(`SELECT mode, stopped_at, state FROM index_state WHERE username = ?`, user).Scan(&mode, &at, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return IndexStop{}, nil
+	}
+	if err != nil {
+		return IndexStop{}, err
+	}
+	paused := state == "paused"
+	return IndexStop{Stopped: !paused, Paused: paused, Full: mode == "full", At: at}, nil
 }
 
 // --- pending ---
@@ -638,22 +746,35 @@ type AcceptedItem struct {
 	SourcePath   string // the name it had in the upload folder
 	AcceptedPath string // where it is now, relative to the archive
 	DocType      string
+	DocDate      string
 	Summary      string
+	Confidence   float64 // how sure the suggestion was, 0..1
 	AcceptedAt   time.Time
 }
 
 // AcceptedItems lists the user's accepted documents, newest first, plus how
-// many there are in all. Only those whose destination was recorded can be
-// undone, so older ones (accepted before that was recorded) are not listed.
-func (d *DB) AcceptedItems(user string, limit, offset int) ([]AcceptedItem, int, error) {
+// many there are in all (that match). Only those whose destination was
+// recorded can be undone, so older ones (accepted before that was recorded)
+// are not listed. A non-empty query keeps the documents in which every word
+// of it appears in the original name, the destination, the type, the date
+// or the summary (ignoring case).
+func (d *DB) AcceptedItems(user, query string, limit, offset int) ([]AcceptedItem, int, error) {
+	where := `username = ? AND status = 'accepted' AND accepted_path != ''`
+	args := []any{user}
+	for _, word := range strings.Fields(query) {
+		like := "%" + likeEscaper.Replace(word) + "%"
+		where += ` AND (source_path LIKE ? ESCAPE '\' OR accepted_path LIKE ? ESCAPE '\' OR COALESCE(doc_type, '') LIKE ? ESCAPE '\'
+			OR COALESCE(doc_date, '') LIKE ? ESCAPE '\' OR COALESCE(summary, '') LIKE ? ESCAPE '\')`
+		args = append(args, like, like, like, like, like)
+	}
 	var total int
-	if err := d.QueryRow(`SELECT COUNT(1) FROM pending WHERE username = ? AND status = 'accepted' AND accepted_path != ''`, user).Scan(&total); err != nil {
+	if err := d.QueryRow(`SELECT COUNT(1) FROM pending WHERE `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	rows, err := d.Query(`
-		SELECT id, source_path, accepted_path, doc_type, summary, resolved_at
-		FROM pending WHERE username = ? AND status = 'accepted' AND accepted_path != ''
-		ORDER BY resolved_at DESC, id DESC LIMIT ? OFFSET ?`, user, limit, offset)
+		SELECT id, source_path, accepted_path, doc_type, doc_date, summary, confidence, resolved_at
+		FROM pending WHERE `+where+`
+		ORDER BY resolved_at DESC, id DESC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -662,16 +783,21 @@ func (d *DB) AcceptedItems(user string, limit, offset int) ([]AcceptedItem, int,
 	var out []AcceptedItem
 	for rows.Next() {
 		var it AcceptedItem
-		var docType, summary sql.NullString
+		var docType, docDate, summary sql.NullString
+		var confidence sql.NullFloat64
 		var at sql.NullTime
-		if err := rows.Scan(&it.ID, &it.SourcePath, &it.AcceptedPath, &docType, &summary, &at); err != nil {
+		if err := rows.Scan(&it.ID, &it.SourcePath, &it.AcceptedPath, &docType, &docDate, &summary, &confidence, &at); err != nil {
 			return nil, 0, err
 		}
-		it.DocType, it.Summary, it.AcceptedAt = docType.String, summary.String, at.Time
+		it.DocType, it.DocDate, it.Summary = docType.String, docDate.String, summary.String
+		it.Confidence, it.AcceptedAt = confidence.Float64, at.Time
 		out = append(out, it)
 	}
 	return out, total, rows.Err()
 }
+
+// likeEscaper makes a search word match literally in a LIKE ... ESCAPE '\'.
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
 // UndoAccepted takes back an accepted item after its file has been moved
 // out of the archive again: the item goes back into the review queue with

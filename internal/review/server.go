@@ -12,11 +12,13 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	stdpath "path"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"docifier/internal/app"
 	"docifier/internal/auth"
@@ -31,6 +33,9 @@ import (
 type Server struct {
 	App  *app.App
 	Auth *auth.Auth
+	// SMBAddress is the server name or IP scanners reach the SMB service at;
+	// empty means the host name the browser used.
+	SMBAddress string
 }
 
 func (s *Server) Handler() http.Handler {
@@ -51,12 +56,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/archive/pause", s.handleAPIArchiveControl)
 	mux.HandleFunc("POST /api/archive/resume", s.handleAPIArchiveControl)
 	mux.HandleFunc("POST /api/archive/stop", s.handleAPIArchiveControl)
+	mux.HandleFunc("POST /api/archive/purge", s.handleAPIArchivePurge)
 	mux.HandleFunc("GET /api/archive/browse", s.handleAPIArchiveBrowse)
 	mux.HandleFunc("GET /api/archive/file", s.handleAPIArchiveFile)
+	mux.HandleFunc("GET /api/stats", s.handleAPIStats)
+	mux.HandleFunc("DELETE /api/stats", s.handleAPIClearStats)
 	mux.HandleFunc("GET /api/settings", s.handleAPIGetSettings)
 	mux.HandleFunc("PUT /api/settings", s.handleAPIPutSettings)
 	mux.HandleFunc("GET /api/ollama/tags", s.handleAPIOllamaTags)
 	mux.HandleFunc("POST /api/browse", s.handleAPIBrowse)
+	mux.HandleFunc("POST /api/browse/mkdir", s.handleAPIMakeFolder)
+	mux.HandleFunc("POST /api/smb/{account}/password", s.handleAPISMBPassword)
 	mux.HandleFunc("GET /thumbnail/{id}", s.handleThumbnail)
 	mux.Handle("/", spaHandler(webui.FS()))
 	return s.Auth.Middleware(mux)
@@ -235,7 +245,7 @@ func (s *Server) handleAPIAccept(w http.ResponseWriter, r *http.Request) {
 
 	upload, archive := u.Upload(), u.Archive()
 	if upload == nil || archive == nil {
-		writeJSONError(w, http.StatusConflict, "the upload or archive folder is not available — check it in Settings")
+		writeJSONError(w, http.StatusConflict, "the input or archive folder is not available — check it in Settings")
 		return
 	}
 
@@ -355,7 +365,7 @@ func (s *Server) handleAPIUndo(w http.ResponseWriter, r *http.Request) {
 
 	upload, archive := u.Upload(), u.Archive()
 	if upload == nil || archive == nil {
-		writeJSONError(w, http.StatusConflict, "the upload or archive folder is not available — check it in Settings")
+		writeJSONError(w, http.StatusConflict, "the input or archive folder is not available — check it in Settings")
 		return
 	}
 
@@ -368,16 +378,16 @@ func (s *Server) handleAPIUndo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ok, err := storage.Exists(ctx, upload, item.SourcePath); err != nil {
-		writeJSONError(w, http.StatusBadGateway, "check the upload folder: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, "check the input folder: "+err.Error())
 		return
 	} else if ok {
-		writeJSONError(w, http.StatusConflict, fmt.Sprintf("a file named %s is already in your upload folder", item.SourcePath))
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf("a file named %s is already in your input folder", item.SourcePath))
 		return
 	}
 
 	if dir := stdpath.Dir(item.SourcePath); dir != "." {
 		if err := upload.MkdirAll(ctx, dir); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "create folder in the upload folder: "+err.Error())
+			writeJSONError(w, http.StatusInternalServerError, "create folder in the input folder: "+err.Error())
 			return
 		}
 	}
@@ -402,11 +412,13 @@ type acceptedDTO struct {
 	ID int64 `json:"id"`
 	// OriginalName is what the file was called in the upload folder (and is
 	// called again after Undo); Destination is where it is now.
-	OriginalName string `json:"originalName"`
-	Destination  string `json:"destination"`
-	DocType      string `json:"docType,omitempty"`
-	Summary      string `json:"summary,omitempty"`
-	AcceptedAt   string `json:"acceptedAt,omitempty"`
+	OriginalName string  `json:"originalName"`
+	Destination  string  `json:"destination"`
+	DocType      string  `json:"docType,omitempty"`
+	DocDate      string  `json:"docDate,omitempty"`
+	Summary      string  `json:"summary,omitempty"`
+	Confidence   float64 `json:"confidence,omitempty"`
+	AcceptedAt   string  `json:"acceptedAt,omitempty"`
 }
 
 type acceptedResponse struct {
@@ -415,7 +427,8 @@ type acceptedResponse struct {
 }
 
 // handleAPIAccepted lists the documents docifier moved for the user, newest
-// first, a page at a time (?limit=, ?offset=).
+// first, a page at a time (?limit=, ?offset=), optionally only those that
+// match a search (?q=).
 func (s *Server) handleAPIAccepted(w http.ResponseWriter, r *http.Request) {
 	user, _ := s.userOf(r)
 	limit, offset := 10, 0
@@ -425,16 +438,17 @@ func (s *Server) handleAPIAccepted(w http.ResponseWriter, r *http.Request) {
 	if v, err := strconv.Atoi(r.URL.Query().Get("offset")); err == nil && v > 0 {
 		offset = v
 	}
-	items, total, err := s.App.DB.AcceptedItems(user, limit, offset)
+	items, total, err := s.App.DB.AcceptedItems(user, r.URL.Query().Get("q"), limit, offset)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	resp := acceptedResponse{Items: make([]acceptedDTO, 0, len(items)), Total: total}
 	for _, it := range items {
-		dto := acceptedDTO{ID: it.ID, OriginalName: it.SourcePath, Destination: it.AcceptedPath, DocType: it.DocType, Summary: it.Summary}
+		dto := acceptedDTO{ID: it.ID, OriginalName: it.SourcePath, Destination: it.AcceptedPath, DocType: it.DocType,
+			DocDate: it.DocDate, Summary: it.Summary, Confidence: it.Confidence}
 		if !it.AcceptedAt.IsZero() {
-			dto.AcceptedAt = it.AcceptedAt.Format("2006-01-02 15:04:05")
+			dto.AcceptedAt = it.AcceptedAt.UTC().Format(time.RFC3339)
 		}
 		resp.Items = append(resp.Items, dto)
 	}
@@ -480,7 +494,7 @@ func (s *Server) handleAPIRetry(w http.ResponseWriter, r *http.Request) {
 
 	upload := u.Upload()
 	if upload == nil {
-		writeJSONError(w, http.StatusConflict, "the upload folder is not available — check it in Settings")
+		writeJSONError(w, http.StatusConflict, "the input folder is not available — check it in Settings")
 		return
 	}
 	if ok, err := storage.Exists(r.Context(), upload, item.SourcePath); err != nil || !ok {
@@ -525,7 +539,7 @@ func (s *Server) handleAPIReprocessAll(w http.ResponseWriter, r *http.Request) {
 	db := s.App.DB
 	upload := u.Upload()
 	if upload == nil {
-		writeJSONError(w, http.StatusConflict, "the upload folder is not available — check it in Settings")
+		writeJSONError(w, http.StatusConflict, "the input folder is not available — check it in Settings")
 		return
 	}
 
@@ -564,19 +578,27 @@ func (s *Server) handleAPIReprocessAll(w http.ResponseWriter, r *http.Request) {
 type archiveStatusDTO struct {
 	Archive      string `json:"archive"`
 	CatalogCount int    `json:"catalogCount"`
-	Running      bool   `json:"running"`
-	Full         bool   `json:"full"` // the current (or last) run re-indexes everything
-	Paused       bool   `json:"paused"`
-	Pausing      bool   `json:"pausing"`
-	Done         int    `json:"done"`
-	Total        int    `json:"total"`
-	LastAdded    int    `json:"lastAdded"`
-	LastDone     int    `json:"lastDone"`
-	LastErr      string `json:"lastErr,omitempty"`
-	LastStopped  bool   `json:"lastStopped"`
-	HasRunOnce   bool   `json:"hasRunOnce"`
-	StartedAt    string `json:"startedAt,omitempty"`
-	FinishedAt   string `json:"finishedAt,omitempty"`
+	CatalogBytes int64  `json:"catalogBytes"` // how much the index holds
+	// Stopped says the user stopped indexing (it stays stopped across
+	// restarts until they start it again); StoppedFull, that it was a full
+	// re-index.
+	Stopped     bool   `json:"stopped"`
+	StoppedFull bool   `json:"stoppedFull,omitempty"`
+	StoppedAt   string `json:"stoppedAt,omitempty"`
+
+	Running     bool   `json:"running"`
+	Full        bool   `json:"full"` // the current (or last) run re-indexes everything
+	Paused      bool   `json:"paused"`
+	Pausing     bool   `json:"pausing"`
+	Done        int    `json:"done"`
+	Total       int    `json:"total"`
+	LastAdded   int    `json:"lastAdded"`
+	LastDone    int    `json:"lastDone"`
+	LastErr     string `json:"lastErr,omitempty"`
+	LastStopped bool   `json:"lastStopped"`
+	HasRunOnce  bool   `json:"hasRunOnce"`
+	StartedAt   string `json:"startedAt,omitempty"`
+	FinishedAt  string `json:"finishedAt,omitempty"`
 
 	// What the archive holds, as of the last time it was listed (by a scan or
 	// a run); Scanned is false until then.
@@ -595,6 +617,14 @@ func (s *Server) archiveStatus(user string, u *app.UserState) (archiveStatusDTO,
 	if err != nil {
 		return archiveStatusDTO{}, err
 	}
+	size, err := s.App.DB.CatalogSize(user)
+	if err != nil {
+		return archiveStatusDTO{}, err
+	}
+	stop, err := s.App.DB.IndexStopped(user)
+	if err != nil {
+		return archiveStatusDTO{}, err
+	}
 	st := u.Tracker.Snapshot()
 	settings := u.Settings()
 	cov, err := u.Tracker.Coverage(s.App.DB, user)
@@ -602,12 +632,16 @@ func (s *Server) archiveStatus(user string, u *app.UserState) (archiveStatusDTO,
 		return archiveStatusDTO{}, err
 	}
 	dto := archiveStatusDTO{
-		Archive: describeFolders(settings.Archives), CatalogCount: count,
+		Archive: describeFolders(settings.Archives), CatalogCount: count, CatalogBytes: size,
 		Running: st.Running, Full: st.Mode == index.Full, Paused: st.Paused, Pausing: st.Pausing,
 		Done: st.Done, Total: st.Total,
 		LastAdded: st.LastAdded, LastDone: st.LastDone, LastErr: st.LastErr, LastStopped: st.LastStop, HasRunOnce: st.HasRunOnce,
 		Scanned: cov.Scanned, Scanning: st.Scanning, ScanErr: st.ScanErr,
 		Files: cov.Total, Indexed: cov.Indexed, NotIndexed: cov.Total - cov.Indexed, NameOnly: cov.NameOnly,
+	}
+	if stop.Stopped && !st.Running {
+		dto.Stopped, dto.StoppedFull = true, stop.Full
+		dto.StoppedAt = stop.At.Local().Format("2006-01-02 15:04:05")
 	}
 	if !st.ScannedAt.IsZero() {
 		dto.ScannedAt = st.ScannedAt.Format("2006-01-02 15:04:05")
@@ -645,6 +679,8 @@ func describeFolder(kind, path string) string {
 		return "ownCloud: " + path
 	case storage.KindLocal:
 		return path
+	case storage.KindSMB:
+		return "SMB share " + path
 	}
 	return ""
 }
@@ -712,13 +748,29 @@ func (s *Server) handleAPIArchiveIndex(w http.ResponseWriter, r *http.Request) {
 // handleAPIArchiveControl pauses, resumes or stops the running indexing.
 func (s *Server) handleAPIArchiveControl(w http.ResponseWriter, r *http.Request) {
 	user, u := s.userOf(r)
+	var err error
 	switch stdpath.Base(r.URL.Path) {
 	case "pause":
-		u.Tracker.Pause()
+		err = u.PauseIndexing()
 	case "resume":
-		u.Tracker.Resume()
+		err = u.ResumeIndexing()
 	case "stop":
-		u.Tracker.Stop()
+		err = u.StopIndexing()
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.writeArchiveStatus(w, user, u)
+}
+
+// handleAPIArchivePurge empties the user's index and starts indexing their
+// archive again from scratch; until that is done, suggestions are guesses.
+func (s *Server) handleAPIArchivePurge(w http.ResponseWriter, r *http.Request) {
+	user, u := s.userOf(r)
+	if err := u.PurgeIndex(); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	s.writeArchiveStatus(w, user, u)
 }
@@ -740,24 +792,90 @@ type archiveEntryDTO struct {
 	ModTime   string `json:"modTime,omitempty"`
 	FileCount int    `json:"fileCount,omitempty"`
 	DirSize   int64  `json:"dirSize,omitempty"`
+
+	// Index says how much of it is indexed: "indexed" (a folder: all its
+	// files), "partial" (a folder: some of its files), "processing" (a file
+	// being indexed right now, or a folder with such a file anywhere in it,
+	// subfolders included), "none", or "" when
+	// unknown (a folder with no files, or one in ownCloud before the archive
+	// was listed). IndexedFiles of TotalFiles are the numbers for a folder;
+	// NameOnly marks a file indexed by its name only (no text was read).
+	Index        string `json:"index,omitempty"`
+	IndexedFiles int    `json:"indexedFiles,omitempty"`
+	TotalFiles   int    `json:"totalFiles,omitempty"`
+	NameOnly     bool   `json:"nameOnly,omitempty"`
+
+	// Stats is when a file was last indexed and how long each step took;
+	// nil for a file indexed before this was recorded, or not at all.
+	Stats *store.ProcessingStats `json:"stats,omitempty"`
+}
+
+// indexState sums up how many of a folder's files are indexed.
+func indexState(indexed, total int) string {
+	switch {
+	case total == 0:
+		return ""
+	case indexed == total:
+		return "indexed"
+	case indexed == 0:
+		return "none"
+	}
+	return "partial"
+}
+
+// beingIndexedIn says whether current, the file being indexed right now (""
+// when none), is inside dir or one of its subfolders.
+func beingIndexedIn(dir, current string) bool {
+	return current != "" && strings.HasPrefix(current, dir+"/")
+}
+
+// folderIndexCounts counts, from a listing of the archive's files, the files
+// and indexed files in each folder directly inside dir (recursively).
+func folderIndexCounts(listed []string, dir string, sources map[string]string) (total, indexed map[string]int) {
+	total, indexed = map[string]int{}, map[string]int{}
+	prefix := ""
+	if dir != "" {
+		prefix = dir + "/"
+	}
+	for _, p := range listed {
+		if !strings.HasPrefix(p, prefix) {
+			continue
+		}
+		rest := p[len(prefix):]
+		i := strings.IndexByte(rest, '/')
+		if i < 0 {
+			continue // a file directly in dir
+		}
+		name := rest[:i]
+		total[name]++
+		if _, ok := sources[p]; ok {
+			indexed[name]++
+		}
+	}
+	return total, indexed
 }
 
 type archiveBrowseResponse struct {
 	Path    string            `json:"path"`
 	Parent  string            `json:"parent,omitempty"`
 	Entries []archiveEntryDTO `json:"entries"`
+	// Indexing says an indexing run is going on (with the statistics only).
+	Indexing bool `json:"indexing,omitempty"`
 }
 
-// dirStats walks dir and returns the total number of files and their
-// combined size. A folder that can't be read counts as empty rather than
-// failing the whole listing.
-func dirStats(ctx context.Context, f storage.FS, dir string) (count int, size int64) {
+// dirStats walks dir and returns the total number of files, their combined
+// size, and how many of them are indexed (in sources). A folder that can't
+// be read counts as empty rather than failing the whole listing.
+func dirStats(ctx context.Context, f storage.FS, dir string, sources map[string]string) (count int, size int64, indexed int) {
 	storage.Walk(ctx, f, dir, func(rel string, e storage.Entry) error {
 		count++
 		size += e.Size
+		if _, ok := sources[rel]; ok {
+			indexed++
+		}
 		return nil
 	})
-	return count, size
+	return count, size, indexed
 }
 
 // handleAPIArchiveBrowse lists the contents of a folder in the user's
@@ -767,8 +885,11 @@ func dirStats(ctx context.Context, f storage.FS, dir string) (count int, size in
 // ownCloud that would cost a request per folder, so the numbers are left out.
 // "?stats=0" leaves them out for any archive: the review cards list the files
 // of the folder being typed into, and don't need the counts.
+//
+// With the statistics, every entry also says whether it is indexed; for a
+// folder in ownCloud that is taken from the last listing of the archive.
 func (s *Server) handleAPIArchiveBrowse(w http.ResponseWriter, r *http.Request) {
-	_, u := s.userOf(r)
+	user, u := s.userOf(r)
 	archive := u.Archive()
 	if archive == nil {
 		writeJSONError(w, http.StatusBadRequest, "archive folder is not configured")
@@ -792,7 +913,26 @@ func (s *Server) handleAPIArchiveBrowse(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	resp := archiveBrowseResponse{Path: relPath, Entries: []archiveEntryDTO{}}
+	stats := r.URL.Query().Get("stats") != "0"
+	run := u.Tracker.Snapshot()
+	var sources map[string]string
+	var listedTotal, listedIndexed map[string]int
+	var timings map[string]store.ProcessingStats
+	if stats {
+		if sources, err = s.App.DB.CatalogSources(user); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if listed, ok := u.Tracker.Listed(); ok {
+			listedTotal, listedIndexed = folderIndexCounts(listed, relPath, sources)
+		}
+		// Only for showing: a listing without them is still worth having.
+		if timings, err = s.App.DB.ProcessingInDir(user, store.StatsIndex, relPath); err != nil {
+			log.Printf("archive browse: statistics of %s: %v", relPath, err)
+		}
+	}
+
+	resp := archiveBrowseResponse{Path: relPath, Entries: []archiveEntryDTO{}, Indexing: stats && run.Running}
 	if relPath != "" {
 		resp.Parent = stdpath.Dir(relPath)
 		if resp.Parent == "." {
@@ -808,14 +948,35 @@ func (s *Server) handleAPIArchiveBrowse(w http.ResponseWriter, r *http.Request) 
 		dto := archiveEntryDTO{Name: e.Name, Path: childRel, IsDir: e.IsDir}
 		if e.IsDir {
 			// Counting a folder's files is cheap on this machine and a request
-			// per folder in ownCloud, so only the former.
-			if leaf, _ := storage.Resolve(archive, childRel); leaf.Kind() == storage.KindLocal && r.URL.Query().Get("stats") != "0" {
-				dto.FileCount, dto.DirSize = dirStats(ctx, archive, childRel)
+			// per folder in ownCloud, so only the former; for the latter the
+			// last listing of the archive tells how much is indexed.
+			if leaf, _ := storage.Resolve(archive, childRel); stats && leaf.Kind() == storage.KindLocal {
+				dto.FileCount, dto.DirSize, dto.IndexedFiles = dirStats(ctx, archive, childRel, sources)
+				dto.TotalFiles = dto.FileCount
+				dto.Index = indexState(dto.IndexedFiles, dto.TotalFiles)
+			} else if stats && listedTotal != nil {
+				dto.TotalFiles, dto.IndexedFiles = listedTotal[e.Name], listedIndexed[e.Name]
+				dto.Index = indexState(dto.IndexedFiles, dto.TotalFiles)
+			}
+			if stats && beingIndexedIn(childRel, run.Current) {
+				dto.Index = "processing" // a document in it, or in a subfolder, is being read
 			}
 		} else {
 			dto.Size = e.Size
 			if !e.ModTime.IsZero() {
 				dto.ModTime = e.ModTime.Format("2006-01-02 15:04:05")
+			}
+			if stats {
+				dto.Index = "none"
+				if src, ok := sources[childRel]; ok {
+					dto.Index, dto.NameOnly = "indexed", src == "path"
+				}
+				if run.Current == childRel {
+					dto.Index = "processing"
+				}
+				if st, ok := timings[childRel]; ok {
+					dto.Stats = &st
+				}
 			}
 		}
 		resp.Entries = append(resp.Entries, dto)
@@ -829,6 +990,40 @@ func (s *Server) handleAPIArchiveBrowse(w http.ResponseWriter, r *http.Request) 
 	})
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// statsResponse sums up how long processing took, step by step: Index for
+// the files of the archive, Review for new documents in the review queue.
+type statsResponse struct {
+	Index  store.ProcessingTotals `json:"index"`
+	Review store.ProcessingTotals `json:"review"`
+}
+
+// handleAPIStats returns where the user's indexing and review pipeline
+// spend their time, for the statistics in Settings.
+func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
+	user, _ := s.userOf(r)
+	var resp statsResponse
+	var err error
+	if resp.Index, err = s.App.DB.ProcessingTotalsOf(user, store.StatsIndex); err == nil {
+		resp.Review, err = s.App.DB.ProcessingTotalsOf(user, store.StatsReview)
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleAPIClearStats forgets the user's statistics, e.g. to measure again
+// after a change of hardware or settings.
+func (s *Server) handleAPIClearStats(w http.ResponseWriter, r *http.Request) {
+	user, _ := s.userOf(r)
+	if err := s.App.DB.ClearProcessing(user); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // handleAPIArchiveFile serves a single file from the user's archive, either
@@ -877,14 +1072,75 @@ type modelsDTO struct {
 // shown under its Name (made up from the path if left empty when saving).
 type folderDTO struct {
 	Kind string `json:"kind"`
-	Path string `json:"path"`
+	Path string `json:"path"` // for an SMB folder: its account
 	Name string `json:"name"`
+	// SMB is how a scanner reaches an SMB folder, and what arrived last
+	// (only in responses).
+	SMB *smbFolderDTO `json:"smb,omitempty"`
 }
 
-func folderDTOs(list []store.Folder) []folderDTO {
+// smbFolderDTO is what to enter in the scanner for an SMB folder. The
+// password is never sent back; only a new one, once (see smbLoginDTO).
+type smbFolderDTO struct {
+	Server    string `json:"server"`
+	Share     string `json:"share"`
+	Username  string `json:"username"`
+	Path      string `json:"path"` // \\server\share
+	LastFile  string `json:"lastFile,omitempty"`
+	LastAt    string `json:"lastAt,omitempty"`
+	Problem   string `json:"problem,omitempty"`
+	ProblemAt string `json:"problemAt,omitempty"`
+}
+
+// smbLoginDTO is a new password for an SMB folder, shown once.
+type smbLoginDTO struct {
+	Folder   string `json:"folder"`
+	Server   string `json:"server"`
+	Share    string `json:"share"`
+	Username string `json:"username"`
+	Path     string `json:"path"`
+	Password string `json:"password"`
+}
+
+func uncPath(server, share string) string { return `\\` + server + `\` + share }
+
+// smbServer is the address scanners reach the SMB service at: the configured
+// one, or else the host name the browser used to reach docifier (usually
+// the same machine).
+func (s *Server) smbServer(r *http.Request) string {
+	if s.SMBAddress != "" {
+		return s.SMBAddress
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return strings.Trim(host, "[]")
+}
+
+func (s *Server) smbLogin(r *http.Request, l app.SMBLogin) smbLoginDTO {
+	server := s.smbServer(r)
+	return smbLoginDTO{Folder: l.Folder, Server: server, Share: l.Account, Username: l.Account, Path: uncPath(server, l.Account), Password: l.Password}
+}
+
+func (s *Server) folderDTOs(r *http.Request, user string, list []store.Folder) []folderDTO {
 	out := make([]folderDTO, len(list))
 	for i, f := range list {
 		out[i] = folderDTO{Kind: f.Kind, Path: f.Path, Name: f.Name}
+		if f.Kind == storage.KindSMB {
+			server := s.smbServer(r)
+			d := &smbFolderDTO{Server: server, Share: f.Path, Username: f.Path, Path: uncPath(server, f.Path)}
+			if st, ok := s.App.SMBStatus(user, f.Path); ok {
+				d.LastFile, d.Problem = st.LastFile, st.Problem
+				if !st.LastAt.IsZero() {
+					d.LastAt = st.LastAt.Format("2006-01-02 15:04:05")
+				}
+				if !st.ProblemAt.IsZero() {
+					d.ProblemAt = st.ProblemAt.Format("2006-01-02 15:04:05")
+				}
+			}
+			out[i].SMB = d
+		}
 	}
 	return out
 }
@@ -911,15 +1167,21 @@ type settingsDTO struct {
 	LocalRoot string `json:"localRoot,omitempty"`
 	// Models are set by the server's administrator and shown read-only.
 	Models modelsDTO `json:"models"`
+	// SMBEnabled says whether upload folders can be SMB scanner folders.
+	SMBEnabled bool `json:"smbEnabled"`
+	// NewSMBLogins are the logins of SMB folders the save just created, with
+	// their passwords (only in the response to that save).
+	NewSMBLogins []smbLoginDTO `json:"newSmbLogins,omitempty"`
 }
 
-func (s *Server) settingsDTO(u *app.UserState) settingsDTO {
+func (s *Server) settingsDTO(r *http.Request, u *app.UserState) settingsDTO {
 	st := u.Settings()
 	localRoot, _ := s.App.LocalRootFor(u.Name())
 	m := s.App.Models()
 	return settingsDTO{
-		Uploads:    folderDTOs(st.Uploads),
-		Archives:   folderDTOs(st.Archives),
+		SMBEnabled: s.App.SMB() != nil,
+		Uploads:    s.folderDTOs(r, u.Name(), st.Uploads),
+		Archives:   s.folderDTOs(r, u.Name(), st.Archives),
 		OwnCloud:   ownCloudDTO{URL: st.OwnCloudURL, Username: st.OwnCloudUser, PasswordSet: st.OwnCloudPasswordEnc != ""},
 		Configured: u.Configured(),
 		Problem:    u.Problem(),
@@ -931,7 +1193,7 @@ func (s *Server) settingsDTO(u *app.UserState) settingsDTO {
 
 func (s *Server) handleAPIGetSettings(w http.ResponseWriter, r *http.Request) {
 	_, u := s.userOf(r)
-	writeJSON(w, http.StatusOK, s.settingsDTO(u))
+	writeJSON(w, http.StatusOK, s.settingsDTO(r, u))
 }
 
 // handleAPIPutSettings is how a user chooses their folders (the setup wizard
@@ -946,7 +1208,7 @@ func (s *Server) handleAPIPutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err := s.App.UpdateSettings(r.Context(), user, app.SettingsInput{
+	_, logins, err := s.App.UpdateSettingsWithLogins(r.Context(), user, app.SettingsInput{
 		Uploads:          folderInputs(body.Uploads),
 		Archives:         folderInputs(body.Archives),
 		OwnCloudURL:      body.OwnCloud.URL,
@@ -958,7 +1220,23 @@ func (s *Server) handleAPIPutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, s.settingsDTO(u))
+	dto := s.settingsDTO(r, u)
+	for _, l := range logins {
+		dto.NewSMBLogins = append(dto.NewSMBLogins, s.smbLogin(r, l))
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// handleAPISMBPassword gives one of the user's SMB folders a new password and
+// returns it, once. The scanner needs the new one from then on.
+func (s *Server) handleAPISMBPassword(w http.ResponseWriter, r *http.Request) {
+	user, _ := s.userOf(r)
+	l, err := s.App.ResetSMBPassword(user, r.PathValue("account"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.smbLogin(r, l))
 }
 
 // handleAPIOllamaTags lists models already pulled on the configured Ollama
@@ -1017,6 +1295,35 @@ func (s *Server) handleAPIBrowse(w http.ResponseWriter, r *http.Request) {
 		resp.Entries = append(resp.Entries, browseEntry{Name: e.Name, Path: e.Path})
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+type makeFolderRequest struct {
+	browseRequest
+	Name string `json:"name"`
+}
+
+// handleAPIMakeFolder creates a folder inside the folder being browsed in the
+// folder picker (on the server or in ownCloud, with the same rules as
+// handleAPIBrowse) and returns its path.
+func (s *Server) handleAPIMakeFolder(w http.ResponseWriter, r *http.Request) {
+	user, _ := s.userOf(r)
+	var body makeFolderRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	path, err := s.App.MakeFolder(r.Context(), user, app.BrowseInput{
+		Kind:             body.Kind,
+		Path:             body.Path,
+		OwnCloudURL:      body.OwnCloud.URL,
+		OwnCloudUser:     body.OwnCloud.Username,
+		OwnCloudPassword: body.OwnCloud.Password,
+	}, body.Name)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"path": path})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

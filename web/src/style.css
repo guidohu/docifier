@@ -17,6 +17,21 @@
   --success-soft: #eafaf0;
   --warning: #d97706;
   --warning-soft: #fef6e7;
+  /* How much of an archive file or folder is indexed. */
+  --index-done: #16a34a;
+  --index-busy: #2563eb;
+  --index-todo: #ea580c;
+  /* One colour per processing step (see processingSteps.js), in a fixed
+     order checked for colour-blind separation of neighbours. */
+  --step-1: #257de0;
+  --step-2: #f47230;
+  --step-3: #00b894;
+  --step-4: #f2a600;
+  --step-5: #ee7fac;
+  --step-6: #008a17;
+  --step-7: #6a4ce2;
+  --step-8: #ec4647;
+  --step-other: #9aa1ac;
 
   --radius-sm: 8px;
   --radius: 12px;
@@ -48,6 +63,18 @@
     --success-soft: #16261c;
     --warning: #fbbf24;
     --warning-soft: #2a2110;
+    --index-done: #4ade80;
+    --index-busy: #5b8def;
+    --index-todo: #fb923c;
+    --step-1: #338ced;
+    --step-2: #e76624;
+    --step-3: #00a888;
+    --step-4: #d28e05;
+    --step-5: #e24d8b;
+    --step-6: #0aac23;
+    --step-7: #9887ef;
+    --step-8: #eb6263;
+    --step-other: #6b7280;
 
     color-scheme: dark;
   }

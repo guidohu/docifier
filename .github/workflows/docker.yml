@@ -1,11 +1,12 @@
 name: Docker images
 
-# Builds the two images of the app and, outside pull requests, publishes
+# Builds the images of the app and, outside pull requests, publishes
 # them to the GitHub Container Registry (ghcr.io/<owner>/<image>):
 #
 #   docifier      the Go backend with the Vue UI embedded in the binary
 #                 (so there is no separate frontend image), ./Dockerfile
 #   docifier-ocr  the Python/Surya OCR sidecar, ./ocrservice/Dockerfile
+#   docifier-smb  the Samba sidecar for SMB scanner folders, ./smbservice/Dockerfile
 #
 # Tags: branch name, pull request number, git tag (v1.2.3 -> 1.2.3 and
 # 1.2), short commit sha, and `latest` for the default branch. Pull requests
@@ -55,6 +56,9 @@ jobs:
           - image: docifier-ocr
             context: ./ocrservice
             file: ./ocrservice/Dockerfile
+          - image: docifier-smb
+            context: ./smbservice
+            file: ./smbservice/Dockerfile
     steps:
       - uses: actions/checkout@v4
 

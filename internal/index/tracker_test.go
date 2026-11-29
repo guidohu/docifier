@@ -224,12 +224,18 @@ func TestStopEndsAPausedRunAndKeepsWhatWasIndexed(t *testing.T) {
 	tr := &Tracker{}
 	tr.Start(db, alice, ollama.New(embedSrv.URL), ocr.New("http://127.0.0.1:1"), "m", 0, 100, localFS(t, root))
 	<-first
+	if cur := tr.Snapshot().Current; cur != "a.txt" && cur != "b.txt" {
+		t.Errorf("current file = %q, want one of the archive's files", cur)
+	}
 	tr.Pause()
 	close(release)
 	waitFor(t, "the run to hold", func() bool { return !tr.Snapshot().Pausing })
 
 	tr.Stop()
 	st := tr.Snapshot()
+	if st.Current != "" {
+		t.Errorf("a stopped run still has a current file: %q", st.Current)
+	}
 	if st.Running || !st.LastStop || st.LastErr != "" {
 		t.Errorf("after stop: %+v", st)
 	}
@@ -243,5 +249,56 @@ func TestStopEndsAPausedRunAndKeepsWhatWasIndexed(t *testing.T) {
 	waitFor(t, "the new run", func() bool { return !tr.Snapshot().Running })
 	if n, _ := db.CatalogCount(alice); n != 2 {
 		t.Errorf("catalog has %d entries", n)
+	}
+}
+
+func TestStartModePausedListsTheArchiveThenWaits(t *testing.T) {
+	var requests atomic.Int32
+	embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Write([]byte(`{"embedding":[0.1,0.2,0.3]}`))
+	}))
+	defer embedSrv.Close()
+	db := openTestDB(t)
+	root := t.TempDir()
+	plainFiles(t, root, "a.txt", "b.txt")
+
+	var completed atomic.Int32
+	tr := &Tracker{Completed: func() { completed.Add(1) }}
+	if !tr.StartModePaused(Missing, db, alice, ollama.New(embedSrv.URL), ocr.New("http://127.0.0.1:1"), "m", 0, 100, localFS(t, root)) {
+		t.Fatal("expected the run to start")
+	}
+	if st := tr.Snapshot(); !st.Running || !st.Paused {
+		t.Errorf("want a paused run from the outset, got %+v", st)
+	}
+	waitFor(t, "the run to hold", func() bool { return !tr.Snapshot().Pausing })
+	time.Sleep(50 * time.Millisecond)
+	if paths, listed := tr.Listed(); !listed || len(paths) != 2 {
+		t.Errorf("the archive is listed before the run holds: %v (listed %v)", paths, listed)
+	}
+	if n := requests.Load(); n != 0 {
+		t.Errorf("a paused run read %d documents", n)
+	}
+
+	tr.Resume()
+	waitFor(t, "the run to finish", func() bool { return !tr.Snapshot().Running })
+	if st := tr.Snapshot(); st.LastAdded != 2 || st.LastStop {
+		t.Errorf("after resume: %+v", st)
+	}
+	if completed.Load() != 1 {
+		t.Errorf("Completed called %d times", completed.Load())
+	}
+}
+
+func TestCompletedIsNotCalledForAStoppedRun(t *testing.T) {
+	db := openTestDB(t)
+	root := t.TempDir()
+	plainFiles(t, root, "a.txt")
+	var completed atomic.Int32
+	tr := &Tracker{Completed: func() { completed.Add(1) }}
+	tr.StartModePaused(Missing, db, alice, ollama.New("http://127.0.0.1:1"), ocr.New("http://127.0.0.1:1"), "m", 0, 100, localFS(t, root))
+	tr.Stop()
+	if st := tr.Snapshot(); !st.LastStop || completed.Load() != 0 {
+		t.Errorf("after stop: %+v, Completed called %d times", st, completed.Load())
 	}
 }

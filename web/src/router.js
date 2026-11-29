@@ -11,7 +11,7 @@ const router = createRouter({
   routes: [
     { path: '/', name: 'queue', component: ReviewQueue, meta: { wide: true } },
     { path: '/archive', name: 'archive', component: ArchivePage },
-    { path: '/settings', name: 'settings', component: SettingsPage },
+    { path: '/settings/:section?', name: 'settings', component: SettingsPage },
     { path: '/login', name: 'login', component: LoginPage, meta: { public: true } },
     { path: '/password', name: 'password', component: PasswordHelper, meta: { public: true } },
   ],

@@ -23,6 +23,10 @@ import (
 const (
 	KindLocal    = "local"
 	KindOwnCloud = "owncloud"
+	// KindSMB is an upload folder a scanner reaches over SMB. Its path is the
+	// SMB account; what docifier watches is that account's private inbox, a
+	// folder on the server (see package smb).
+	KindSMB = "smb"
 )
 
 var (

@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -271,6 +273,38 @@ func TestBrowseLocalIsConfinedAndShowsOnlyFolders(t *testing.T) {
 	}
 }
 
+func TestMakeFolderCreatesAFolderInsideTheRoot(t *testing.T) {
+	root := tempRoot(t)
+	os.MkdirAll(filepath.Join(root, "Existing"), 0o755)
+	a := newApp(t, func(o *Options) { o.LocalRoot = root })
+
+	got, err := a.MakeFolder(ctx, alice, BrowseInput{Kind: "local"}, " Scans ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != filepath.Join(root, "Scans") {
+		t.Errorf("path = %q", got)
+	}
+	if fi, err := os.Stat(got); err != nil || !fi.IsDir() {
+		t.Errorf("not created: %v", err)
+	}
+	if got, err := a.MakeFolder(ctx, alice, BrowseInput{Kind: "local", Path: got}, "Hall"); err != nil || got != filepath.Join(root, "Scans", "Hall") {
+		t.Errorf("nested = %q, %v", got, err)
+	}
+
+	for _, bad := range []string{"", "  ", ".", "..", ".hidden", "a/b", `a\b`, "existing"} {
+		if _, err := a.MakeFolder(ctx, alice, BrowseInput{Kind: "local"}, bad); err == nil {
+			t.Errorf("name %q must be refused", bad)
+		}
+	}
+	if _, err := a.MakeFolder(ctx, alice, BrowseInput{Kind: "local", Path: filepath.Dir(root)}, "evil"); err == nil {
+		t.Error("creating outside the root must fail")
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(root), "evil")); err == nil {
+		t.Error("a folder was created outside the root")
+	}
+}
+
 // --- ownCloud ---
 
 func TestUpdateSettingsWithOwnCloudFolders(t *testing.T) {
@@ -421,6 +455,26 @@ func TestBrowseOwnCloudUsesTheConnectionFromTheForm(t *testing.T) {
 	in.OwnCloudPassword = ""
 	if _, err := a.Browse(ctx, alice, in); err == nil {
 		t.Error("browsing without ever entering a password must fail")
+	}
+}
+
+func TestMakeFolderInOwnCloud(t *testing.T) {
+	url, dir := ownCloud(t)
+	os.MkdirAll(filepath.Join(dir, "Documents"), 0o755)
+	a := newApp(t)
+	in := BrowseInput{Kind: "owncloud", Path: "Documents", OwnCloudURL: url, OwnCloudUser: "alice", OwnCloudPassword: "app-pw"}
+	got, err := a.MakeFolder(ctx, alice, in, "Scans")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "Documents/Scans" {
+		t.Errorf("path = %q", got)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "Documents", "Scans")); err != nil || !fi.IsDir() {
+		t.Errorf("not created: %v", err)
+	}
+	if _, err := a.MakeFolder(ctx, alice, in, "Scans"); err == nil {
+		t.Error("an existing name must be refused")
 	}
 }
 
@@ -1091,9 +1145,9 @@ func TestSetupWarningSaysWhatIsMissing(t *testing.T) {
 		s    store.UserSettings
 		want string
 	}{
-		"nothing":      {store.UserSettings{}, "No upload or archive folders"},
+		"nothing":      {store.UserSettings{}, "No input or archive folders"},
 		"only uploads": {store.UserSettings{Uploads: f}, "No archive folder"},
-		"only archive": {store.UserSettings{Archives: f}, "No upload folder"},
+		"only archive": {store.UserSettings{Archives: f}, "No input folder"},
 		"both":         {store.UserSettings{Uploads: f, Archives: f}, ""},
 	} {
 		got := SetupWarning(tc.s)
@@ -1312,4 +1366,160 @@ func TestOverlapMessagesNameTheFoldersOnce(t *testing.T) {
 	if !strings.Contains(err.Error(), `"Inbox"`) || !strings.Contains(err.Error(), `"Archive"`) {
 		t.Errorf("the message should name both folders: %v", err)
 	}
+}
+
+func TestAStoppedIndexingStaysStoppedAcrossRestarts(t *testing.T) {
+	var once sync.Once
+	first, release := make(chan struct{}), make(chan struct{})
+	embed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(first) })
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Write([]byte(`{"embedding":[0.1,0.2,0.3]}`))
+	}))
+	t.Cleanup(embed.Close)
+	t.Cleanup(func() { close(release) })
+
+	db := openTestDB(t)
+	box, _ := secret.FromPassphrase("test")
+	opts := Options{Models: Models{OllamaHost: embed.URL, OCRHost: "http://127.0.0.1:1", VisionModel: "v", EmbedModel: "e"}, Box: box}
+	a, err := New(db, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := t.TempDir()
+	for _, n := range []string{"a.txt", "b.txt"} {
+		os.WriteFile(filepath.Join(archive, n), []byte(n), 0o644)
+	}
+	if _, err := a.UpdateSettings(ctx, alice, localSettings(t.TempDir(), archive)); err != nil {
+		t.Fatal(err)
+	}
+	u := a.User(alice)
+	select {
+	case <-first: // saving the archive started indexing it
+	case <-time.After(5 * time.Second):
+		t.Fatal("indexing did not start")
+	}
+	if err := u.StopIndexing(); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := db.IndexStopped(alice); !st.Stopped || st.Full {
+		t.Fatalf("the stop was not remembered: %+v", st)
+	}
+
+	// After a restart, the archive is only listed, not indexed.
+	a2, err := New(db, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2.Start([]string{alice})
+	u2 := a2.User(alice)
+	waitUntil(t, "the archive to be listed", func() bool {
+		s := u2.Tracker.Snapshot()
+		return !s.Scanning && !s.ScannedAt.IsZero()
+	})
+	if s := u2.Tracker.Snapshot(); s.Running || s.HasRunOnce {
+		t.Errorf("indexing restarted on its own: %+v", s)
+	}
+
+	// Starting it again is the user's call, and forgets the stop.
+	if !u2.SyncArchive() {
+		t.Error("starting indexing again failed")
+	}
+	if st, _ := db.IndexStopped(alice); st.Stopped {
+		t.Error("the stop is still remembered after starting again")
+	}
+	u2.Tracker.Stop()
+}
+
+func TestAPausedIndexingStaysPausedAcrossRestarts(t *testing.T) {
+	var once sync.Once
+	var requests atomic.Int32
+	first, release := make(chan struct{}), make(chan struct{})
+	embed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		once.Do(func() { close(first) })
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Write([]byte(`{"embedding":[0.1,0.2,0.3]}`))
+	}))
+	t.Cleanup(embed.Close)
+	var closeRelease sync.Once
+	releaseAll := func() { closeRelease.Do(func() { close(release) }) }
+	t.Cleanup(releaseAll)
+
+	db := openTestDB(t)
+	box, _ := secret.FromPassphrase("test")
+	opts := Options{Models: Models{OllamaHost: embed.URL, OCRHost: "http://127.0.0.1:1", VisionModel: "v", EmbedModel: "e"}, Box: box}
+	a, err := New(db, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := t.TempDir()
+	for _, n := range []string{"a.txt", "b.txt", "c.txt"} {
+		os.WriteFile(filepath.Join(archive, n), []byte(n), 0o644)
+	}
+	if _, err := a.UpdateSettings(ctx, alice, localSettings(t.TempDir(), archive)); err != nil {
+		t.Fatal(err)
+	}
+	u := a.User(alice)
+	select {
+	case <-first:
+	case <-time.After(5 * time.Second):
+		t.Fatal("indexing did not start")
+	}
+	if err := u.PauseIndexing(); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := db.IndexStopped(alice); !st.Paused || st.Stopped || st.Full {
+		t.Fatalf("the pause was not remembered: %+v", st)
+	}
+	u.Tracker.Stop() // the container goes down
+
+	// After a restart, the run is there again, but paused.
+	a2, err := New(db, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2.Start([]string{alice})
+	u2 := a2.User(alice)
+	waitUntil(t, "the paused run to hold", func() bool {
+		s := u2.Tracker.Snapshot()
+		return s.Running && s.Paused && !s.Pausing
+	})
+	before := requests.Load()
+	time.Sleep(50 * time.Millisecond)
+	if n := requests.Load(); n != before {
+		t.Errorf("a paused run read documents after the restart (%d requests, was %d)", n, before)
+	}
+
+	// Resuming it forgets the pause, and the run goes through.
+	releaseAll()
+	if err := u2.ResumeIndexing(); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := db.IndexStopped(alice); st.Paused || st.Stopped {
+		t.Errorf("the pause is still remembered after resuming: %+v", st)
+	}
+	waitUntil(t, "the run to finish", func() bool { return !u2.Tracker.Snapshot().Running })
+	if s := u2.Tracker.Snapshot(); s.LastStop || s.LastErr != "" {
+		t.Errorf("after resume: %+v", s)
+	}
+}
+
+func waitUntil(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for i := 0; i < 500; i++ {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
 }

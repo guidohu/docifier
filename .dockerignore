@@ -9,7 +9,9 @@
 .env.*
 !.env.example
 docifier.json
+_tmp
 data
+smb
 *.db
 *.db-wal
 *.db-shm
@@ -24,5 +26,6 @@ README.md
 Dockerfile
 docker-compose.yml
 
-# The OCR sidecar has its own build context (./ocrservice).
+# The sidecars have their own build contexts.
 ocrservice
+smbservice
