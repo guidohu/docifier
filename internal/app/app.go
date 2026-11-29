@@ -56,6 +56,12 @@ type Options struct {
 	// SMB (each with its own login, served by the Samba sidecar). Nil means
 	// SMB folders are not offered.
 	SMB *smb.Service
+
+	// DataDir is the folder holding docifier's database and the key for
+	// stored credentials. It can never be chosen as (or inside) a user's
+	// folder on the server, and neither can a folder containing it: either
+	// would let a user read every other user's data and the key.
+	DataDir string
 }
 
 type App struct {
@@ -84,6 +90,13 @@ func New(db *store.DB, opts Options) (*App, error) {
 			return nil, err
 		}
 		opts.LocalRoot = resolveExisting(root)
+	}
+	if opts.DataDir != "" {
+		dir, err := filepath.Abs(opts.DataDir)
+		if err != nil {
+			return nil, err
+		}
+		opts.DataDir = resolveExisting(dir)
 	}
 	return &App{
 		DB:        db,
@@ -414,10 +427,15 @@ func (a *App) checkLocal(user, folder string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// The SMB shares and inboxes hold every user's scans; none of it may be
-	// chosen as a folder on the server, whatever the local root.
-	if a.opts.SMB != nil && within(a.opts.SMB.Root(), resolveExisting(abs)) {
-		return "", errors.New("this folder belongs to docifier's SMB shares and can't be chosen")
+	// The SMB shares and inboxes hold every user's scans, and the data folder
+	// the database and its key; none of it may be chosen as a folder on the
+	// server, whatever the local root — nor a folder that contains it.
+	real := resolveExisting(abs)
+	if a.opts.SMB != nil && overlaps(a.opts.SMB.Root(), real) {
+		return "", errors.New("this folder is, contains or is inside docifier's SMB shares and can't be chosen")
+	}
+	if a.opts.DataDir != "" && overlaps(a.opts.DataDir, real) {
+		return "", errors.New("this folder is, contains or is inside docifier's database folder and can't be chosen")
 	}
 	root, err := a.LocalRootFor(user)
 	if err != nil {
@@ -438,6 +456,9 @@ func inside(a, b string) bool {
 	b = strings.TrimSuffix(b, "/")
 	return a == b || strings.HasPrefix(a, b+"/")
 }
+
+// overlaps reports whether one of the paths is the other or inside it.
+func overlaps(a, b string) bool { return within(a, b) || within(b, a) }
 
 // within reports whether path is root or inside it.
 func within(root, path string) bool {

@@ -490,3 +490,34 @@ func TestOpenFactory(t *testing.T) {
 		t.Error("an unknown kind should fail")
 	}
 }
+
+func TestDAVRefusesMetadataAndLinkLocalAddresses(t *testing.T) {
+	for _, addr := range []string{"169.254.169.254:80", "[fe80::1]:80", "0.0.0.0:80", "[::ffff:169.254.169.254]:80", "224.0.0.1:80"} {
+		if err := checkDAVAddress("tcp", addr, nil); err == nil {
+			t.Errorf("%s: allowed", addr)
+		}
+	}
+	for _, addr := range []string{"192.168.1.10:443", "10.0.0.5:80", "127.0.0.1:8080", "[2001:db8::1]:443", "203.0.113.7:443"} {
+		if err := checkDAVAddress("tcp", addr, nil); err != nil {
+			t.Errorf("%s: refused: %v", addr, err)
+		}
+	}
+	d := davFS(t, "http://169.254.169.254/latest/", "")
+	if err := d.Ping(ctx); err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Errorf("ping of the metadata service: %v", err)
+	}
+}
+
+func TestDAVContentTypeComesFromTheExtensionNotTheServer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte("<script>alert(1)</script>"))
+	}))
+	t.Cleanup(srv.Close)
+	d := davFS(t, srv.URL+"/dav/", "")
+	rec := httptest.NewRecorder()
+	ServeFile(rec, httptest.NewRequest("GET", "/x", nil), d, "evil.pdf", false)
+	if ct := rec.Header().Get("Content-Type"); ct != "application/pdf" {
+		t.Errorf("content type %q, want application/pdf", ct)
+	}
+}

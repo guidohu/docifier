@@ -69,7 +69,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/smb/{account}/password", s.handleAPISMBPassword)
 	mux.HandleFunc("GET /thumbnail/{id}", s.handleThumbnail)
 	mux.Handle("/", spaHandler(webui.FS()))
-	return s.Auth.Middleware(mux)
+	return secure(s.Auth.Middleware(mux))
 }
 
 // userOf returns the logged-in user of the request and their runtime state.
@@ -1353,6 +1353,7 @@ func parseID(s string) (int64, error) {
 func spaHandler(fsys fs.FS) http.Handler {
 	fileServer := http.FileServer(http.FS(fsys))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
 		p := strings.TrimPrefix(stdpath.Clean(r.URL.Path), "/")
 		if p == "" || p == "." {
 			p = "index.html"

@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"docifier/internal/app"
 	"docifier/internal/auth"
@@ -100,6 +101,7 @@ func main() {
 		LocalRoot: cfg.LocalRoot,
 		Box:       box,
 		SMB:       smbService,
+		DataDir:   filepath.Dir(cfg.DBPath),
 	})
 	if err != nil {
 		log.Fatalf("initialize app: %v", err)
@@ -135,7 +137,18 @@ func main() {
 		Auth:       auth.New(users, auth.Options{DisablePasswordHelper: cfg.DisablePasswordHelper}),
 	}
 	log.Printf("web UI listening on %s", webURL(cfg.HTTPAddr))
-	if err := http.ListenAndServe(cfg.HTTPAddr, srv.Handler()); err != nil {
+	// Timeouts so slow or idle clients can't hold connections (and memory)
+	// forever. There is no write timeout: archive files and PDFs are streamed
+	// to the browser and may legitimately take a while.
+	httpServer := &http.Server{
+		Addr:              cfg.HTTPAddr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       time.Minute,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
+	}
+	if err := httpServer.ListenAndServe(); err != nil {
 		log.Fatalf("http server: %v", err)
 	}
 }

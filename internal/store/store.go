@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	stdpath "path"
 	"strings"
 	"time"
@@ -166,6 +167,12 @@ const catalogColumns = `path, dir, filename, doc_type, content_text, embedding, 
 func Open(path string) (*DB, error) {
 	if err := checkWritable(path); err != nil {
 		return nil, err
+	}
+	// A new database is readable by docifier's user only: it holds the text
+	// of every user's documents. (SQLite gives its -wal and -shm files the
+	// same mode as the database.) An existing file keeps the mode it has.
+	if f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
+		f.Close()
 	}
 
 	// A single connection avoids SQLITE_BUSY from concurrent writers; the

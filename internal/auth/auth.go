@@ -150,19 +150,33 @@ func (a *Auth) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ipKey, userKey := "ip:"+clientIP(r), "user:"+c.Username
-	if a.failures.Blocked(ipKey) || a.failures.Blocked(userKey) {
-		w.Header().Set("Retry-After", "600")
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many failed logins, try again later"})
+	// Every attempt is counted before the password is checked (and given
+	// back if it was right), so parallel requests can't run more guesses than
+	// the budget allows. Usernames longer than any valid one share a key, so
+	// junk names can't make the limiter hold arbitrarily long keys.
+	ipKey, userKey := "ip:"+clientIP(r), "user:"+truncateKey(c.Username, 65)
+	if !a.failures.Take(ipKey) {
+		tooManyLogins(w)
+		return
+	}
+	if !a.failures.Take(userKey) {
+		a.failures.Undo(ipKey)
+		tooManyLogins(w)
 		return
 	}
 
-	if !a.users.Authenticate(c.Username, c.Password) {
-		a.failures.Add(ipKey)
-		a.failures.Add(userKey)
+	release, ok := acquireHashSlot(r.Context())
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "the server is busy, try again"})
+		return
+	}
+	authenticated := a.users.Authenticate(c.Username, c.Password)
+	release()
+	if !authenticated {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid username or password"})
 		return
 	}
+	a.failures.Undo(ipKey)
 	a.failures.Reset(userKey)
 
 	token, err := a.Sessions.Create(c.Username)
@@ -210,13 +224,11 @@ func (a *Auth) handleMe(w http.ResponseWriter, r *http.Request) {
 // travel to the server: use it over HTTPS or on localhost, or hash with
 // `docifier hash-password` instead.)
 func (a *Auth) handlePasswordHash(w http.ResponseWriter, r *http.Request) {
-	ip := "helper:" + clientIP(r)
-	if a.helper.Blocked(ip) {
+	if !a.helper.Take("helper:" + clientIP(r)) {
 		w.Header().Set("Retry-After", "60")
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many requests, try again in a minute"})
 		return
 	}
-	a.helper.Add(ip)
 
 	var body struct {
 		Password string `json:"password"`
@@ -225,13 +237,47 @@ func (a *Auth) handlePasswordHash(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		return
 	}
+	release, ok := acquireHashSlot(r.Context())
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "the server is busy, try again"})
+		return
+	}
 	hash, err := HashPassword(body.Password)
+	release()
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]string{"hash": hash})
+}
+
+func tooManyLogins(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "600")
+	writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many failed logins, try again later"})
+}
+
+// truncateKey caps a client-chosen string used as a limiter key.
+func truncateKey(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+// hashSlots bounds how many argon2id computations run at once. Each one
+// allocates 64 MiB, so without a bound a burst of logins (or password-helper
+// calls) from many addresses could exhaust the server's memory.
+var hashSlots = make(chan struct{}, 4)
+
+// acquireHashSlot waits for a free slot, or gives up when the request ends.
+func acquireHashSlot(ctx context.Context) (release func(), ok bool) {
+	select {
+	case hashSlots <- struct{}{}:
+		return func() { <-hashSlots }, true
+	case <-ctx.Done():
+		return nil, false
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

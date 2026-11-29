@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -419,5 +421,67 @@ func TestAuthStatusWhenConfigured(t *testing.T) {
 	json.Unmarshal(rec.Body.Bytes(), &st)
 	if rec.Code != 200 || st["setup"] || st["passwordHelper"] {
 		t.Errorf("status = %d %v", rec.Code, st)
+	}
+}
+
+func TestConcurrentLoginsCannotExceedTheBudget(t *testing.T) {
+	_, h := testServer(t, Options{})
+	const tries = 40
+	codes := make(chan int, tries)
+	var wg sync.WaitGroup
+	for i := 0; i < tries; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes <- post(h, "/api/login", map[string]string{"username": "alice", "password": "wrong"}).Code
+		}()
+	}
+	wg.Wait()
+	close(codes)
+	checked := 0
+	for c := range codes {
+		if c == http.StatusUnauthorized {
+			checked++
+		}
+	}
+	// Only as many passwords are tried as the budget allows; the rest are
+	// refused without checking.
+	if checked != 8 {
+		t.Errorf("%d passwords were checked, want 8", checked)
+	}
+}
+
+func TestASuccessfulLoginDoesNotUseUpTheAddressBudget(t *testing.T) {
+	_, h := testServer(t, Options{})
+	for i := 0; i < 12; i++ {
+		login(t, h)
+	}
+}
+
+func TestLimiterTakeAndUndo(t *testing.T) {
+	l := newLimiter(2, time.Minute)
+	if !l.Take("k") || !l.Take("k") {
+		t.Fatal("first two takes refused")
+	}
+	if l.Take("k") {
+		t.Fatal("third take allowed")
+	}
+	l.Undo("k")
+	if !l.Take("k") {
+		t.Fatal("take after undo refused")
+	}
+}
+
+func TestLimiterSweepsExpiredKeys(t *testing.T) {
+	now := time.Now()
+	l := newLimiter(1, time.Minute)
+	l.now = func() time.Time { return now }
+	for i := 0; i < maxLimiterKeys; i++ {
+		l.Take("k" + strconv.Itoa(i))
+	}
+	now = now.Add(2 * time.Minute)
+	l.Take("fresh")
+	if len(l.events) != 1 {
+		t.Errorf("%d keys kept, want 1", len(l.events))
 	}
 }

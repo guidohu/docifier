@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -64,7 +66,40 @@ func NewDAV(c Conn, folder string) (*DAV, error) {
 	}
 	u.Path = strings.TrimSuffix(path.Join("/", u.Path, folder), "/")
 	u.RawPath = ""
-	return &DAV{base: u, user: c.Username, pass: c.Password, http: &http.Client{Timeout: requestTimeout}}, nil
+	return &DAV{base: u, user: c.Username, pass: c.Password, http: &http.Client{Timeout: requestTimeout, Transport: davTransport}}, nil
+}
+
+// davTransport is used for every WebDAV request. The URL is whatever a user
+// typed in, so the addresses it may connect to are checked when connecting
+// (after DNS resolution, and again for every redirect), see checkDAVAddress.
+var davTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: checkDAVAddress}
+	t.DialContext = d.DialContext
+	return t
+}()
+
+// checkDAVAddress refuses connections that can't be an ownCloud server but
+// could leak secrets from the machine docifier runs on: link-local addresses
+// (169.254.169.254 is the instance-metadata service of most clouds, which
+// hands out credentials), unspecified and multicast addresses. Servers on the
+// local network stay reachable, since that is where a self-hosted ownCloud
+// usually is.
+func checkDAVAddress(network, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("unexpected address %q", address)
+	}
+	ip = ip.Unmap()
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() {
+		return fmt.Errorf("connecting to %s is not allowed", ip)
+	}
+	return nil
 }
 
 func (d *DAV) Kind() string     { return KindOwnCloud }
@@ -396,15 +431,10 @@ func (d *DAV) serve(w http.ResponseWriter, r *http.Request, rel, contentDisposit
 			w.Header().Set(h, v)
 		}
 	}
-	ct := resp.Header.Get("Content-Type")
-	if ct == "" || strings.HasPrefix(ct, "application/octet-stream") {
-		if t := mime.TypeByExtension(path.Ext(rel)); t != "" {
-			ct = t
-		}
-	}
-	if ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
+	// The type comes from the file's extension, never from the WebDAV
+	// server: a server (or a file in a shared folder) that labels "x.pdf" as
+	// text/html would otherwise get HTML rendered inline on our origin.
+	w.Header().Set("Content-Type", contentTypeFor(rel))
 	w.Header().Set("Content-Disposition", contentDisposition)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(resp.StatusCode)

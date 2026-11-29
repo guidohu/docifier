@@ -153,7 +153,10 @@ where only `/password` is usable, and says so in the log.
 Logins are rate limited, sessions live in memory (a restart logs everyone
 out) and last 14 days; the session cookie is `HttpOnly` and `SameSite=Lax`,
 and `Secure` when the request came over HTTPS (also behind a reverse proxy
-that sets `X-Forwarded-Proto`).
+that sets `X-Forwarded-Proto`). Requests that change anything are refused
+when a browser says they come from another site (cross-site request
+forgery), and the UI is sent with a Content Security Policy and may not be
+framed by other sites.
 
 ## Each user's folders
 
@@ -249,6 +252,9 @@ as long as the URL and username are unchanged.
 Note that users can make the server connect to any WebDAV URL they type, so
 on an installation open to people you don't trust, restrict outgoing
 connections from the server or container as you would for any such feature.
+docifier itself refuses link-local addresses (such as a cloud's metadata
+service at `169.254.169.254`) and multicast/unspecified addresses; servers on
+the local network stay reachable.
 
 ### SMB shares
 
@@ -287,8 +293,9 @@ per user.
 - **Removing** an SMB share (× next to it, then *Save*) deletes its login, share and inbox. It is
   refused while scans from it are still waiting for review (accept or reject
   them first); rejected ones are deleted with it.
-- Folders on the server can never be chosen inside the SMB folder (`-smb-root`),
-  whatever the local root.
+- Folders on the server can never be the SMB folder (`-smb-root`), inside
+  it or contain it, whatever the local root. The same goes for the folder
+  holding docifier's database and key (the folder of `-db`).
 
 **Setting it up (administrator).** Samba runs as a sidecar container
 (`/smbservice`), started with the Compose profile `smb`. In `.env`:

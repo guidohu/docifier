@@ -43,8 +43,11 @@ services:
         condition: service_completed_successfully
     volumes:
       - ${STORAGE_DIR:-./_tmp}/ollama:/root/.ollama
+    # Ollama's API has no authentication (anyone who reaches it can run,
+    # pull or delete models), so it is published on this machine's loopback
+    # only; docifier reaches it over the Compose network.
     ports:
-      - "11434:11434"
+      - "127.0.0.1:11434:11434"
     healthcheck:
       test: ["CMD", "ollama", "list"]
       interval: 10s

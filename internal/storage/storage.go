@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"mime"
 	"net/http"
 	"os"
 	"path"
@@ -246,9 +247,20 @@ func ServeFile(w http.ResponseWriter, r *http.Request, f FS, rel string, downloa
 			return
 		}
 		defer r2.Close()
+		w.Header().Set("Content-Type", contentTypeFor(name))
 		w.Header().Set("Content-Disposition", cd)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		io.Copy(w, r2)
 	}
+}
+
+// contentTypeFor is the media type a file is served with, from its
+// extension alone.
+func contentTypeFor(name string) string {
+	if t := mime.TypeByExtension(path.Ext(name)); t != "" {
+		return t
+	}
+	return "application/octet-stream"
 }
 
 func escapeHeaderFilename(name string) string {

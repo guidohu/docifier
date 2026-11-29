@@ -1523,3 +1523,23 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 	}
 	t.Fatalf("timed out waiting for %s", what)
 }
+
+func TestTheDatabaseFolderCannotBeChosen(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "db")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a := newApp(t, func(o *Options) { o.DataDir = dataDir })
+	upload := t.TempDir()
+	for _, archive := range []string{dataDir, base, filepath.Join(dataDir, "sub")} {
+		os.MkdirAll(archive, 0o755)
+		_, err := a.UpdateSettings(context.Background(), "alice", localSettings(upload, archive))
+		if err == nil || !strings.Contains(err.Error(), "database folder") {
+			t.Errorf("archive %s: err = %v, want refusal", archive, err)
+		}
+	}
+	if _, err := a.UpdateSettings(context.Background(), "alice", localSettings(upload, t.TempDir())); err != nil {
+		t.Errorf("an unrelated folder: %v", err)
+	}
+}
