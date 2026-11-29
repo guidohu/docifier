@@ -14,9 +14,9 @@ const several = computed(() => hasSeveralArchives())
 
 <template>
   <span class="archive-path">
-    <span v-if="several && parts.archive" class="archive-tag" :title="`In the archive folder ${parts.archive}`">{{ parts.archive }}</span>
+    <span v-if="several && parts.archive" class="archive-tag" :title="`In the archive ${parts.archive}`">{{ parts.archive }}</span>
     <span v-if="parts.rest" class="rest">{{ parts.rest }}</span>
-    <span v-else class="root">{{ several && parts.archive ? 'top level' : '(archive root)' }}</span>
+    <span v-else class="root">top level</span>
   </span>
 </template>
 

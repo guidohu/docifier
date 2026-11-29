@@ -166,9 +166,9 @@ services:
     ports:
       - "8787:8787"
     environment:
-      # Who may log in: "username:hash" entries separated by ";". Create the
-      # hash at http://localhost:8787/password (it shows the form with every
-      # "$" doubled, as Compose needs) or with `docifier hash-password`.
+      # Who may log in: "username:hash" entries separated by ";", set in .env.
+      # Open http://localhost:8787 with it empty and the page walks you
+      # through it; or run: docker compose run --rm --no-deps docifier hash-password
       - DOCIFIER_USERS=${DOCIFIER_USERS:-}
       # Optional: protects the stored ownCloud app passwords. Without it a
       # random key is kept next to the database, in STORAGE_DIR/db.

@@ -9,6 +9,7 @@ import (
 	"docifier/internal/ollama"
 	"docifier/internal/storage"
 	"docifier/internal/store"
+	"docifier/internal/timing"
 )
 
 // Status is a point-in-time snapshot of a Tracker's state, safe to read
@@ -31,9 +32,20 @@ type Status struct {
 	FinishedAt time.Time
 	HasRunOnce bool
 
+	// File is the file being indexed right now, step by step, or between
+	// two files (e.g. while paused) the one just finished; nil before the
+	// run's first file and once the run is over.
+	File *FileProgress
+
 	Scanning  bool
 	ScannedAt time.Time // when the archive was last listed (by a scan or a run)
 	ScanErr   string
+}
+
+// FileProgress is where the indexing of one file is at.
+type FileProgress struct {
+	Path string
+	timing.Live
 }
 
 // Coverage says how much of the archive is in the catalog, as of the last
@@ -54,7 +66,9 @@ type Tracker struct {
 	mu     sync.Mutex
 	status Status
 
-	paths   []string // the archive as of the last listing
+	paths   []string         // the archive as of the last listing
+	file    *timing.Recorder // times the steps of status.File
+	fileRel string
 	listed  bool
 	resume  chan struct{} // non-nil while paused; closed to resume
 	cancel  context.CancelFunc
@@ -69,7 +83,11 @@ type Tracker struct {
 func (t *Tracker) Snapshot() Status {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.status
+	st := t.status
+	if t.file != nil {
+		st.File = &FileProgress{Path: t.fileRel, Live: t.file.Live()}
+	}
+	return st
 }
 
 // Coverage compares the archive, as last listed, with the user's catalog.
@@ -155,6 +173,7 @@ func (t *Tracker) start(mode Mode, paused bool, db *store.DB, user string, clien
 	t.status.LastErr = ""
 	t.status.LastStop = false
 	t.status.StartedAt = time.Now()
+	t.file, t.fileRel = nil, ""
 	t.mu.Unlock()
 
 	go func() {
@@ -169,9 +188,17 @@ func (t *Tracker) start(mode Mode, paused bool, db *store.DB, user string, clien
 				t.status.Total = total
 				t.mu.Unlock()
 			},
-			Started: func(rel string) {
+			Started: func(rel string, rec *timing.Recorder) {
 				t.mu.Lock()
 				t.status.Current = rel
+				t.file, t.fileRel = rec, rel
+				t.mu.Unlock()
+			},
+			Finished: func(rel string, _ *timing.Recorder) {
+				t.mu.Lock()
+				if t.status.Current == rel {
+					t.status.Current = ""
+				}
 				t.mu.Unlock()
 			},
 			Wait: t.waitIfPaused,
@@ -180,6 +207,7 @@ func (t *Tracker) start(mode Mode, paused bool, db *store.DB, user string, clien
 		t.mu.Lock()
 		t.status.Running = false
 		t.status.Current = ""
+		t.file, t.fileRel = nil, ""
 		t.status.Paused, t.status.Pausing = false, false
 		t.resume = nil
 		t.status.HasRunOnce = true

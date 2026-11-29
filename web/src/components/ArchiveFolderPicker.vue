@@ -5,6 +5,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { browseArchive } from '../api.js'
 import { hasSeveralArchives, splitArchivePath } from '../archivePath.js'
 import ArchivePath from './ArchivePath.vue'
+import { settingsState } from '../settingsStore.js'
 import Icon from './Icon.vue'
 
 const props = defineProps({
@@ -25,7 +26,7 @@ const path = computed(() => current.value?.path ?? '')
 const atArchives = computed(() => several && path.value === '')
 
 const crumbs = computed(() => {
-  const out = [{ name: several ? 'Archives' : 'Archive', path: '' }]
+  const out = [{ name: several ? 'All archives' : settingsState.archives[0]?.name || 'Archive', path: '' }]
   let acc = ''
   for (const part of path.value.split('/').filter(Boolean)) {
     acc = acc ? `${acc}/${part}` : part

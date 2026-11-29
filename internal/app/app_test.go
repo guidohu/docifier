@@ -701,7 +701,7 @@ func TestAFolderThatCannotBeOpenedAtStartupIsReportedNotFatal(t *testing.T) {
 	if u.Configured() {
 		t.Error("a missing folder means not usable")
 	}
-	if p := u.Problem(); !strings.Contains(p, "archive folder") {
+	if p := u.Problem(); !strings.Contains(p, "archive") {
 		t.Errorf("problem = %q", p)
 	}
 	if u.Upload() == nil {
@@ -1083,7 +1083,7 @@ func TestAFolderThatCannotBeOpenedLeavesTheOthersUsable(t *testing.T) {
 	if !u.Configured() {
 		t.Error("one archive being away must not stop the rest")
 	}
-	if p := u.Problem(); !strings.Contains(p, "archive folder \"Drive\"") {
+	if p := u.Problem(); !strings.Contains(p, "archive \"Drive\"") {
 		t.Errorf("problem = %q", p)
 	}
 	arch, ok := u.Archive().(*storage.Union)
@@ -1145,9 +1145,9 @@ func TestSetupWarningSaysWhatIsMissing(t *testing.T) {
 		s    store.UserSettings
 		want string
 	}{
-		"nothing":      {store.UserSettings{}, "No input or archive folders"},
-		"only uploads": {store.UserSettings{Uploads: f}, "No archive folder"},
-		"only archive": {store.UserSettings{Archives: f}, "No input folder"},
+		"nothing":      {store.UserSettings{}, "No archive and no inbox folder"},
+		"only uploads": {store.UserSettings{Uploads: f}, "No archive is"},
+		"only archive": {store.UserSettings{Archives: f}, "No inbox folder"},
 		"both":         {store.UserSettings{Uploads: f, Archives: f}, ""},
 	} {
 		got := SetupWarning(tc.s)

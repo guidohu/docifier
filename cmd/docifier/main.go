@@ -111,7 +111,7 @@ func main() {
 	a.SetHandler(pl.Process)
 
 	if users == nil {
-		log.Printf("no users are configured, so nobody can log in yet. Create a password hash at %s/password (or with `docifier hash-password`), then add the user to the configuration file or DOCIFIER_USERS and restart.", webURL(cfg.HTTPAddr))
+		log.Printf("no users are configured yet. Open %s in a browser: it walks you through creating the first one (or run `docifier hash-password` and add the result to DOCIFIER_USERS or the configuration file, then restart).", webURL(cfg.HTTPAddr))
 	} else {
 		names := users.Names()
 		log.Printf("users: %s", strings.Join(names, ", "))

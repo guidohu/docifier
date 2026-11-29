@@ -5,6 +5,8 @@ import { archiveFileUrl, browseArchive } from '../api.js'
 import { formatDuration, longestFirst, stepColor, stepLabel } from '../processingSteps.js'
 import { formatDateTime } from '../time.js'
 import Icon from './Icon.vue'
+import { archiveNames, hasSeveralArchives } from '../archivePath.js'
+import { settingsState } from '../settingsStore.js'
 import StepBar from './StepBar.vue'
 
 const route = useRoute()
@@ -50,9 +52,14 @@ function pagesNote(st) {
   return st.ocrPages === st.pages ? `${pages}, all by OCR` : `${pages}, ${st.ocrPages} by OCR`
 }
 
+// With several archives the top of the tree lists them ("All archives");
+// with one, the top is that archive, shown under its name.
+const several = computed(() => hasSeveralArchives())
+const isArchiveEntry = (e) => several.value && e.isDir && !e.path.includes('/') && archiveNames().includes(e.name)
+
 const crumbs = computed(() => {
   const parts = (current.value?.path || '').split('/').filter(Boolean)
-  const out = [{ name: 'Archive', path: '' }]
+  const out = [{ name: several.value ? 'All archives' : settingsState.archives[0]?.name || 'Archive', path: '' }]
   let acc = ''
   for (const part of parts) {
     acc = acc ? `${acc}/${part}` : part
@@ -89,6 +96,7 @@ async function go(nextPath) {
   error.value = ''
   highlight.value = ''
   notice.value = ''
+  filter.value = ''
   try {
     current.value = await browseArchive(nextPath)
     path.value = current.value.path
@@ -120,7 +128,7 @@ const hasIndexInfo = computed(() => !!current.value?.entries.some((e) => e.index
 // spinner only while a document is being read right now (the file itself, or
 // one anywhere inside the folder), an orange dot when something is still left
 // to index but nothing in it is being read at the moment.
-const indexIcons = { indexed: 'check', partial: 'dot', processing: 'spinner', none: 'dot' }
+const indexIcons = { indexed: 'check', partial: 'circle', processing: 'spinner', none: 'circle' }
 
 function indexTitle(e) {
   if (!e.isDir) {
@@ -136,11 +144,21 @@ function indexTitle(e) {
   return e.index === 'processing' ? `Being indexed right now — ${counts.charAt(0).toLowerCase()}${counts.slice(1)}` : counts
 }
 
+// Like a file manager: a folder opens, a PDF is shown, anything else is
+// downloaded.
 function open(entry) {
-  if (entry.isDir) {
-    go(entry.path)
-  }
+  if (entry.isDir) go(entry.path)
+  else if (isPdf(entry)) view(entry)
+  else download(entry)
 }
+
+// Narrows the folder being shown by name.
+const filter = ref('')
+const entries = computed(() => {
+  const q = filter.value.trim().toLowerCase()
+  const list = current.value?.entries ?? []
+  return q ? list.filter((e) => e.name.toLowerCase().includes(q)) : list
+})
 
 function download(entry) {
   window.location.href = archiveFileUrl(entry.path, { download: true })
@@ -192,6 +210,14 @@ onMounted(async () => {
           <span v-if="i < crumbs.length - 1" class="sep">/</span>
         </template>
       </div>
+      <input
+        v-if="current && current.entries.length > 8"
+        v-model="filter"
+        type="search"
+        class="filter"
+        placeholder="Filter this folder…"
+        aria-label="Filter this folder by name"
+      />
       <button
         v-if="hasIndexInfo"
         type="button"
@@ -205,8 +231,8 @@ onMounted(async () => {
       </button>
     </div>
 
-    <p v-if="error" class="load-error">{{ error }}</p>
-    <p v-if="notice" class="notice">{{ notice }}</p>
+    <p v-if="error" class="alert alert-danger"><Icon name="alert" /><span class="alert-body">{{ error }}</span></p>
+    <p v-if="notice" class="alert alert-warning"><Icon name="info" /><span class="alert-body">{{ notice }}</span></p>
 
     <p v-if="showStats && hasIndexInfo && hasFiles && !hasTimings && !loading" class="stats-note">
       No timings for the files in this folder yet. They are recorded from now on, whenever a file is indexed.
@@ -214,11 +240,11 @@ onMounted(async () => {
 
     <p v-if="hasIndexInfo && !loading" class="legend" aria-hidden="true">
       <span class="state state-indexed"><Icon name="check" :size="14" /> Indexed</span>
-      <span class="state state-processing"><Icon name="spinner" :size="14" /> Being indexed</span>
-      <span class="state state-none"><Icon name="dot" :size="14" /> Not (fully) indexed yet</span>
+      <span class="state state-processing"><Icon name="spinner" :size="14" /> Being read now</span>
+      <span class="state state-none"><Icon name="circle" :size="14" /> Not indexed yet</span>
     </p>
 
-    <div v-if="loading" class="card skeleton" />
+    <div v-if="loading" class="skeleton" style="height: 220px" />
 
     <div v-else-if="current" class="card list-card">
       <button
@@ -229,10 +255,10 @@ onMounted(async () => {
       >
         <span class="state" aria-hidden="true" />
         <Icon class="kind" name="up" />
-        <span class="name">..</span>
+        <span class="name">Up one level</span>
       </button>
 
-      <template v-for="e in current.entries" :key="e.path">
+      <template v-for="e in entries" :key="e.path">
         <button
           type="button"
           class="row"
@@ -248,15 +274,14 @@ onMounted(async () => {
             :aria-label="indexTitle(e)"
           ><Icon :name="indexIcons[e.index]" :size="14" :spin="e.index === 'processing'" /></span>
           <span v-else class="state" aria-hidden="true" />
-          <Icon class="kind" :name="e.isDir ? 'folder' : 'file'" />
+          <Icon class="kind" :name="isArchiveEntry(e) ? 'archive' : e.isDir ? 'folder' : 'file'" />
           <span class="name">{{ e.name }}</span>
           <span class="meta">
             <template v-if="e.isDir">{{ e.fileCount }} file{{ e.fileCount === 1 ? '' : 's' }} &middot; {{ formatSize(e.dirSize) }}</template>
             <template v-else>{{ formatSize(e.size) }}</template>
           </span>
           <span v-if="!e.isDir" class="actions" @click.stop>
-            <button type="button" class="btn btn-sm" v-if="isPdf(e)" @click="view(e)">View</button>
-            <button type="button" class="btn btn-sm" @click="download(e)">Download</button>
+            <button type="button" class="btn btn-ghost btn-sm btn-icon" :aria-label="`Download ${e.name}`" title="Download" @click="download(e)"><Icon name="download" /></button>
           </span>
         </button>
         <div v-if="showStats && e.stats" class="timing" :class="{ 'row-highlight-tail': e.path === highlight }">
@@ -275,22 +300,22 @@ onMounted(async () => {
         </div>
       </template>
 
-      <p v-if="current.entries.length === 0 && !current.parent" class="empty-note">
-        This folder is empty.
+      <p v-if="entries.length === 0" class="empty-note">
+        {{ filter.trim() ? `Nothing here matches “${filter.trim()}”.` : 'This folder is empty.' }}
       </p>
     </div>
 
     <Teleport to="body">
-      <div v-if="previewEntry" class="overlay" @click.self="closePreview">
-        <div class="preview-modal card">
-          <div class="preview-header">
-            <strong class="mono">{{ previewEntry.name }}</strong>
-            <div class="preview-actions">
-              <button type="button" class="btn btn-sm" @click="download(previewEntry)">Download</button>
+      <div v-if="previewEntry" class="modal-overlay" @click.self="closePreview">
+        <div class="modal modal-wide" role="dialog" aria-modal="true" :aria-label="previewEntry.name" tabindex="-1" @keydown.esc="closePreview">
+          <div class="modal-header">
+            <h2 class="mono">{{ previewEntry.name }}</h2>
+            <div class="page-actions">
+              <button type="button" class="btn btn-sm" @click="download(previewEntry)"><Icon name="download" /> Download</button>
               <button type="button" class="btn btn-sm" @click="closePreview">Close</button>
             </div>
           </div>
-          <iframe class="preview-frame" :src="archiveFileUrl(previewEntry.path)" />
+          <iframe class="modal-frame" :src="archiveFileUrl(previewEntry.path)" :title="previewEntry.name" />
         </div>
       </div>
     </Teleport>
@@ -304,6 +329,13 @@ onMounted(async () => {
   justify-content: space-between;
   gap: 0.6rem;
   margin-bottom: 0.9rem;
+}
+
+.filter {
+  width: 220px;
+  min-height: 1.8rem;
+  font-size: 0.82rem;
+  margin-left: auto;
 }
 
 .crumbs {
@@ -386,31 +418,8 @@ onMounted(async () => {
   color: var(--text-faint);
 }
 
-.load-error {
-  color: var(--danger);
-  background: var(--danger-soft);
-  border: 1px solid var(--danger-border);
-  border-radius: var(--radius-sm);
-  padding: 0.6rem 0.9rem;
-  font-size: 0.88rem;
-  margin-bottom: 1rem;
-}
 
-.skeleton {
-  height: 220px;
-  background: linear-gradient(90deg, var(--surface) 25%, var(--surface-muted) 37%, var(--surface) 63%);
-  background-size: 400% 100%;
-  animation: shimmer 1.4s ease infinite;
-}
 
-@keyframes shimmer {
-  0% {
-    background-position: 100% 50%;
-  }
-  100% {
-    background-position: 0 50%;
-  }
-}
 
 .list-card {
   padding: 0.4rem;
@@ -457,6 +466,10 @@ onMounted(async () => {
   color: var(--index-todo);
 }
 
+.row-dir .name {
+  font-weight: 560;
+}
+
 .kind {
   color: var(--text-muted);
 }
@@ -498,24 +511,12 @@ onMounted(async () => {
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
-.notice {
-  color: var(--text);
-  background: var(--warning-soft);
-  border: 1px solid var(--warning);
-  border-radius: var(--radius-sm);
-  padding: 0.6rem 0.9rem;
-  font-size: 0.88rem;
-  margin-bottom: 1rem;
-}
 
 .row-parent {
   color: var(--text-muted);
   cursor: pointer;
 }
 
-.row:not(.row-dir):not(.row-parent) {
-  cursor: default;
-}
 
 .name {
   flex: 1;
@@ -544,44 +545,8 @@ onMounted(async () => {
   font-size: 0.85rem;
 }
 
-.overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.45);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 100;
-  padding: 1.5rem;
-}
 
-.preview-modal {
-  width: min(900px, 100%);
-  height: min(85vh, 100%);
-  display: flex;
-  flex-direction: column;
-  padding: 0.9rem;
-}
 
-.preview-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.8rem;
-  margin-bottom: 0.7rem;
-}
 
-.preview-actions {
-  display: flex;
-  gap: 0.5rem;
-  flex-shrink: 0;
-}
 
-.preview-frame {
-  flex: 1;
-  width: 100%;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface-muted);
-}
 </style>

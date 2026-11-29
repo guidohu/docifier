@@ -684,6 +684,27 @@ func scanPending(row rowScanner) (PendingItem, error) {
 	return p, nil
 }
 
+// PendingCounts returns how many of the user's pending rows are in each
+// status ("processing", "pending", "error", "rejected", "accepted"), without
+// loading them: for the counts the UI shows in its navigation.
+func (d *DB) PendingCounts(user string) (map[string]int, error) {
+	rows, err := d.Query(`SELECT status, COUNT(1) FROM pending WHERE username = ? GROUP BY status`, user)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var status string
+		var n int
+		if err := rows.Scan(&status, &n); err != nil {
+			return nil, err
+		}
+		out[status] = n
+	}
+	return out, rows.Err()
+}
+
 func (d *DB) PendingByStatus(user, status string) ([]PendingItem, error) {
 	rows, err := d.Query(pendingSelect+` WHERE username = ? AND status = ? ORDER BY created_at ASC`, user, status)
 	if err != nil {

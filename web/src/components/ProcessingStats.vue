@@ -71,7 +71,7 @@ const sections = computed(() => {
     {
       key: 'review',
       title: 'Review queue',
-      intro: 'New documents from your input folders, until their suggestion is ready to review — including the language model calls.',
+      intro: 'New documents from your inbox folders, until their suggestion is ready to review — including the language model calls.',
       empty: 'Nothing timed yet. Timings are recorded from now on, whenever a new document is processed.',
       totals: stats.value.review,
     },

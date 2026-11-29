@@ -143,7 +143,7 @@ func TestSuggestPromptListsDescriptivePartsOfTheTopFolder(t *testing.T) {
 	if _, err := Suggest(context.Background(), client, "m", doc, []float32{1, 0}, neighbors, nil, 3, 3, nil); err != nil {
 		t.Fatal(err)
 	}
-	section := prompt[strings.Index(prompt, "Descriptive parts"):strings.Index(prompt, "All similar documents")]
+	section := prompt[strings.Index(prompt, "Descriptive parts"):strings.Index(prompt, "Most similar documents in the whole archive")]
 	if !strings.Contains(section, "- Kontoauszug_Privatkonto\n") {
 		t.Errorf("expected the top folder's descriptive part:\n%s", section)
 	}

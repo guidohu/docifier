@@ -52,7 +52,7 @@ function choose() {
 .overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.35);
+  background: rgba(10, 12, 16, 0.5);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -72,6 +72,7 @@ function choose() {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  padding: 0 0 0.7rem;
   margin-bottom: 0.7rem;
 }
 

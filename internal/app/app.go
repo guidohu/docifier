@@ -262,11 +262,11 @@ const maxFolders = 10
 func SetupWarning(s store.UserSettings) string {
 	switch {
 	case len(s.Uploads) == 0 && len(s.Archives) == 0:
-		return "No input or archive folders are set up yet, so nothing will be processed. Add at least one input folder and one archive folder."
+		return "No archive and no inbox folder are set up yet, so nothing will be processed. Add an archive and an inbox folder."
 	case len(s.Uploads) == 0:
-		return "No input folder is set up yet, so nothing will be processed. Add at least one input folder. (Your archive is indexed already.)"
+		return "No inbox folder is set up yet, so nothing will be processed. Add an inbox folder. (Your archives are indexed already.)"
 	case len(s.Archives) == 0:
-		return "No archive folder is set up yet, so nothing will be processed. Add at least one archive folder."
+		return "No archive is set up yet, so nothing will be processed. Add an archive."
 	}
 	return ""
 }
@@ -383,14 +383,14 @@ func (u *UserState) openFolders() {
 		for i, f := range list {
 			fs, err := u.app.openFolder(u.name, f.Kind, f.Path, conn)
 			if err != nil {
-				errs = append(errs, fmt.Sprintf("%s folder %q: %v", roleName(role), names[i], err))
+				errs = append(errs, fmt.Sprintf("%s %q: %v", roleName(role), names[i], err))
 				continue
 			}
 			opened[i] = fs
 		}
 		t, err := tree(names, opened, len(list))
 		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s folders: %v", roleName(role), err))
+			errs = append(errs, fmt.Sprintf("%s: %v", rolePlural(role), err))
 		}
 		return t
 	}
@@ -754,16 +754,16 @@ func (a *App) checkFolderList(role string, in []FolderInput) ([]store.Folder, er
 		return nil, nil
 	}
 	if len(rows) > maxFolders {
-		return nil, fmt.Errorf("at most %d %s folders", maxFolders, roleName(role))
+		return nil, fmt.Errorf("at most %d %s", maxFolders, rolePlural(role))
 	}
 	named := make([]storage.NamedFolder, len(rows))
 	out := make([]store.Folder, len(rows))
 	for i, f := range rows {
 		if !a.validKind(role, f.Kind) {
 			if f.Kind == storage.KindSMB && role == "upload" {
-				return nil, fmt.Errorf("%s folder %d: SMB shares are not enabled on this server", roleName(role), i+1)
+				return nil, fmt.Errorf("%s %d: SMB shares are not enabled on this server", roleName(role), i+1)
 			}
-			return nil, fmt.Errorf("%s folder %d: choose whether it is on the server or in ownCloud", roleName(role), i+1)
+			return nil, fmt.Errorf("%s %d: choose whether it is on the server or in ownCloud", roleName(role), i+1)
 		}
 		named[i] = storage.NamedFolder{Name: f.Name, Path: f.Path}
 		if f.Kind == storage.KindSMB {
@@ -771,14 +771,14 @@ func (a *App) checkFolderList(role string, in []FolderInput) ([]store.Folder, er
 			// anyone would choose).
 			named[i].Path = "Scanner"
 			if f.Path != "" && !smb.ValidAccount(f.Path) {
-				return nil, fmt.Errorf("%s folder %d: unknown SMB folder %q", roleName(role), i+1, f.Path)
+				return nil, fmt.Errorf("%s %d: unknown SMB folder %q", roleName(role), i+1, f.Path)
 			}
 		}
 		out[i] = store.Folder{Kind: f.Kind, Path: f.Path}
 	}
 	names, err := storage.MountNames(named)
 	if err != nil {
-		return nil, fmt.Errorf("%s folders: %w", roleName(role), err)
+		return nil, fmt.Errorf("%s: %w", rolePlural(role), err)
 	}
 	for i := range out {
 		out[i].Name = names[i]
@@ -872,7 +872,7 @@ func (a *App) UpdateSettingsWithLogins(ctx context.Context, user string, in Sett
 			}
 			fs, err := prep(ctx, user, f.Kind, f.Path, conn)
 			if err != nil {
-				return nil, fmt.Errorf("%s folder %q: %w", roleName(role), f.Name, err)
+				return nil, fmt.Errorf("%s %q: %w", roleName(role), f.Name, err)
 			}
 			opened[i] = fs
 		}
@@ -987,13 +987,21 @@ func (a *App) UpdateSettingsWithLogins(ctx context.Context, user string, in Sett
 	return next, logins, nil
 }
 
-// roleName is what a folder list is called in messages: the upload folders
-// are the "input folders" in the UI.
+// roleName is what one folder of a list is called in messages, as in the
+// UI: the upload folders are "inbox folders", and each archive folder is an
+// "archive" of its own. rolePlural is the same for several.
 func roleName(role string) string {
 	if role == "upload" {
-		return "input"
+		return "inbox folder"
 	}
 	return role
+}
+
+func rolePlural(role string) string {
+	if role == "upload" {
+		return "inbox folders"
+	}
+	return role + "s"
 }
 
 func names(list []store.Folder) []string {
@@ -1028,7 +1036,7 @@ func checkOverlaps(uploads []store.Folder, upFS map[int]storage.FS, archives []s
 				continue
 			}
 			if upFS[i].Identity() == upFS[j].Identity() {
-				return fmt.Errorf("the input folders %q and %q are the same folder", uploads[i].Name, uploads[j].Name)
+				return fmt.Errorf("the inbox folders %q and %q are the same folder", uploads[i].Name, uploads[j].Name)
 			}
 		}
 	}
@@ -1036,7 +1044,7 @@ func checkOverlaps(uploads []store.Folder, upFS map[int]storage.FS, archives []s
 		for j := i + 1; j < len(archives); j++ {
 			a, b := arFS[i].Identity(), arFS[j].Identity()
 			if inside(a, b) || inside(b, a) {
-				return fmt.Errorf("the archive folders %q and %q must not contain each other: their files would be indexed twice", archives[i].Name, archives[j].Name)
+				return fmt.Errorf("the archives %q and %q must not contain each other: their files would be indexed twice", archives[i].Name, archives[j].Name)
 			}
 		}
 	}
@@ -1046,7 +1054,7 @@ func checkOverlaps(uploads []store.Folder, upFS map[int]storage.FS, archives []s
 		}
 		for j := range archives {
 			if inside(upFS[i].Identity(), arFS[j].Identity()) {
-				return fmt.Errorf("the input folder %q must not be the archive folder %q or inside it: new documents would be indexed as already filed", uploads[i].Name, archives[j].Name)
+				return fmt.Errorf("the inbox folder %q must not be the archive %q or inside it: new documents would be indexed as already filed", uploads[i].Name, archives[j].Name)
 			}
 		}
 	}

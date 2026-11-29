@@ -32,6 +32,8 @@ const envSnippet = computed(() => `${name.value}:${hash.value}`)
 // Docker Compose treats "$" as the start of a variable, so it needs doubling
 // in a compose file or an .env file.
 const composeSnippet = computed(() => `${name.value}:${hash.value.replaceAll('$', '$$$$')}`)
+// The whole line for .env, ready to paste.
+const composeLine = computed(() => `DOCIFIER_USERS=${composeSnippet.value}`)
 
 async function submit() {
   if (!canSubmit.value) return
@@ -64,13 +66,13 @@ async function copy(key, text) {
 
 <template>
   <div class="helper">
-    <h1>Password hash</h1>
+    <h1>Create a user</h1>
     <p class="intro">
-      Passwords are never stored — only their hash (argon2id). Enter a username and password to get
-      the complete user entry for the configuration.
+      Choose a username and password. You get one line to add to the server's configuration — Docifier
+      never stores the password itself, only a secure hash of it.
     </p>
 
-    <p class="warning">
+    <p class="alert alert-warning">
       The password is sent to this server to be hashed; it is not stored or logged. Only use this
       page over <strong>https</strong> or on <strong>localhost</strong>, or run
       <code>docifier hash-password</code> on the server instead.
@@ -106,7 +108,7 @@ async function copy(key, text) {
       <p v-if="error" class="error-text">{{ error }}</p>
       <div>
         <button type="submit" class="btn btn-primary" :disabled="!canSubmit">
-          {{ busy ? 'Hashing…' : 'Create user entry' }}
+          {{ busy ? 'Creating…' : 'Create user entry' }}
         </button>
       </div>
     </form>
@@ -114,50 +116,62 @@ async function copy(key, text) {
     <div v-if="hash" class="card result">
       <p v-if="nameInvalid" class="error-text">Fix the username above; the entries below would be refused.</p>
 
-      <div class="snippet">
-        <div class="snippet-head">
-          <strong>Docker Compose / <code>.env</code></strong>
-          <button type="button" class="btn btn-sm" @click="copy('compose', composeSnippet)">{{ copied === 'compose' ? 'Copied' : 'Copy' }}</button>
-        </div>
-        <p class="hint">
-          The entry for <code>DOCIFIER_USERS=</code> in <code>.env</code>, with every <code>$</code> doubled as Compose
-          requires. Separate several users with <code>;</code>.
-        </p>
-        <pre>{{ composeSnippet }}</pre>
-      </div>
+      <ol class="next-steps">
+        <li>
+          <strong>Put this line into the <code>.env</code> file</strong> next to <code>docker-compose.yml</code>
+          (replace the empty <code>DOCIFIER_USERS=</code> line). For more people, add their entries to the same
+          line, separated by <code>;</code>.
+          <div class="copy-row">
+            <pre>{{ composeLine }}</pre>
+            <button type="button" class="btn btn-sm" @click="copy('compose', composeLine)">{{ copied === 'compose' ? 'Copied' : 'Copy' }}</button>
+          </div>
+        </li>
+        <li>
+          <strong>Apply it</strong> — run this in the same folder:
+          <div class="copy-row">
+            <pre>docker compose up -d</pre>
+            <button type="button" class="btn btn-sm" @click="copy('up', 'docker compose up -d')">{{ copied === 'up' ? 'Copied' : 'Copy' }}</button>
+          </div>
+        </li>
+        <li>
+          <strong><RouterLink to="/login">Log in</RouterLink></strong> with the username and password you just chose.
+        </li>
+      </ol>
 
-      <div class="snippet">
-        <div class="snippet-head">
-          <strong>Environment variable</strong>
-          <button type="button" class="btn btn-sm" @click="copy('env', envSnippet)">{{ copied === 'env' ? 'Copied' : 'Copy' }}</button>
+      <details class="other">
+        <summary>Not using Docker Compose? Other formats</summary>
+        <div class="snippet">
+          <div class="snippet-head">
+            <strong>Environment variable</strong>
+            <button type="button" class="btn btn-sm" @click="copy('env', envSnippet)">{{ copied === 'env' ? 'Copied' : 'Copy' }}</button>
+          </div>
+          <p class="hint">
+            For <code>DOCIFIER_USERS</code> outside Compose (single <code>$</code>). Put it in single quotes in a shell.
+          </p>
+          <pre>{{ envSnippet }}</pre>
         </div>
-        <p class="hint">
-          The same entry for <code>DOCIFIER_USERS</code> outside Compose (single <code>$</code>). Put it in single
-          quotes in a shell.
-        </p>
-        <pre>{{ envSnippet }}</pre>
-      </div>
 
-      <div class="snippet">
-        <div class="snippet-head">
-          <strong>Configuration file</strong>
-          <button type="button" class="btn btn-sm" @click="copy('file', fileSnippet)">{{ copied === 'file' ? 'Copied' : 'Copy' }}</button>
+        <div class="snippet">
+          <div class="snippet-head">
+            <strong>Configuration file</strong>
+            <button type="button" class="btn btn-sm" @click="copy('file', fileSnippet)">{{ copied === 'file' ? 'Copied' : 'Copy' }}</button>
+          </div>
+          <p class="hint">An entry for the <code>"users"</code> list in the JSON file given with <code>-config</code> or <code>DOCIFIER_CONFIG</code>.</p>
+          <pre>{{ fileSnippet }}</pre>
         </div>
-        <p class="hint">An entry for the <code>"users"</code> list in the JSON file given with <code>-config</code> or <code>DOCIFIER_CONFIG</code>.</p>
-        <pre>{{ fileSnippet }}</pre>
-      </div>
 
-      <div class="snippet">
-        <div class="snippet-head">
-          <strong>The hash only</strong>
-          <button type="button" class="btn btn-sm" @click="copy('hash', hash)">{{ copied === 'hash' ? 'Copied' : 'Copy' }}</button>
+        <div class="snippet">
+          <div class="snippet-head">
+            <strong>The hash only</strong>
+            <button type="button" class="btn btn-sm" @click="copy('hash', hash)">{{ copied === 'hash' ? 'Copied' : 'Copy' }}</button>
+          </div>
+          <pre>{{ hash }}</pre>
         </div>
-        <pre>{{ hash }}</pre>
-      </div>
+      </details>
     </div>
 
     <p class="back">
-      <RouterLink :to="authState.user ? '/' : '/login'">{{ authState.user ? 'Back to the review queue' : 'Back to the login' }}</RouterLink>
+      <RouterLink :to="authState.user ? '/' : '/login'">{{ authState.user ? 'Back to the Inbox' : 'Back to the login' }}</RouterLink>
     </p>
   </div>
 </template>
@@ -196,6 +210,43 @@ h1 {
 
 .result {
   margin-top: 1.2rem;
+}
+
+.next-steps {
+  margin: 0;
+  padding-left: 1.3rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  font-size: 0.9rem;
+}
+
+.next-steps li::marker {
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.copy-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin-top: 0.45rem;
+}
+
+.copy-row pre {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
+.other summary {
+  cursor: pointer;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.other .snippet {
+  margin-top: 0.9rem;
 }
 
 .field label {

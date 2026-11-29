@@ -71,7 +71,7 @@ onUnmounted(() => timer && clearInterval(timer))
       <div>
         <h2>Index</h2>
         <p class="intro">
-          What docifier has read from your archive folders: each document's text and an embedding
+          What Docifier has read from your archives: each document's text and an embedding
           of it, which suggestions for new scans are compared against. Your documents themselves
           are not part of it.
         </p>
@@ -93,7 +93,7 @@ onUnmounted(() => timer && clearInterval(timer))
         </template>
         <template v-else-if="status.stopped">Stopped — it does not resume on its own</template>
         <template v-else>Idle</template>
-        · <RouterLink :to="{ name: 'archive' }">Archive page</RouterLink>
+        · <RouterLink :to="{ name: 'archive' }">Archives page</RouterLink>
       </dd>
     </dl>
     <p v-else-if="!error" class="muted">Loading…</p>
@@ -102,7 +102,7 @@ onUnmounted(() => timer && clearInterval(timer))
       <p><strong>Purge the index?</strong></p>
       <ul>
         <li>
-          Everything docifier has read from your archive is deleted
+          Everything Docifier has read from your archive is deleted
           ({{ status?.catalogCount.toLocaleString() }} documents, {{ size.short }}).
         </li>
         <li>
@@ -114,7 +114,7 @@ onUnmounted(() => timer && clearInterval(timer))
           against and will be much less accurate.
         </li>
       </ul>
-      <p class="muted">Your documents, the review queue and past corrections are not affected.</p>
+      <p class="muted">Your documents, your Inbox and past corrections are not affected.</p>
       <div class="panel-actions">
         <button type="button" class="btn" :disabled="purging" @click="confirming = false">Cancel</button>
         <button type="button" class="btn btn-danger" :disabled="purging" @click="purge">
@@ -126,7 +126,7 @@ onUnmounted(() => timer && clearInterval(timer))
     <p v-if="error" class="error-text">{{ error }}</p>
     <p v-if="purged && !confirming" class="success-text">
       Index purged — a full re-index has started. Follow it on the
-      <RouterLink :to="{ name: 'archive' }">Archive page</RouterLink>.
+      <RouterLink :to="{ name: 'archive' }">Archives page</RouterLink>.
     </p>
 
     <div v-if="!confirming" class="panel-actions">

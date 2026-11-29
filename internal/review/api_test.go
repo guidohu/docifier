@@ -1842,15 +1842,15 @@ func TestWarningsFollowWhatIsMissing(t *testing.T) {
 		json.Unmarshal(b.get("/api/settings").Body.Bytes(), &s)
 		return s
 	}
-	if w := get().Warning; !strings.Contains(w, "No input or archive folders") {
+	if w := get().Warning; !strings.Contains(w, "No archive and no inbox folder") {
 		t.Errorf("a new user: %q", w)
 	}
 	putFolders(t, b, []folderDTO{local(t.TempDir(), "")}, nil)
-	if w := get().Warning; !strings.Contains(w, "No archive folder") {
+	if w := get().Warning; !strings.Contains(w, "No archive is") {
 		t.Errorf("uploads only: %q", w)
 	}
 	putFolders(t, b, nil, []folderDTO{local(t.TempDir(), "")})
-	if w := get().Warning; !strings.Contains(w, "No input folder") {
+	if w := get().Warning; !strings.Contains(w, "No inbox folder") {
 		t.Errorf("archive only: %q", w)
 	}
 	putFolders(t, b, []folderDTO{local(t.TempDir(), "")}, []folderDTO{local(t.TempDir(), "")})

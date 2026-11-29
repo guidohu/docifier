@@ -189,3 +189,9 @@ export function fetchStats() {
 export function clearStats() {
   return request('/api/stats', { method: 'DELETE' })
 }
+
+// The shared engines' status (language model server, OCR) and the user's
+// inbox counts, for the header.
+export function fetchSystem() {
+  return request('/api/system')
+}

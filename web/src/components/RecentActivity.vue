@@ -7,6 +7,7 @@ import { RouterLink } from 'vue-router'
 import { fetchAccepted, undoAccepted } from '../api.js'
 import { day, formatDateTime, formatTime } from '../time.js'
 import Icon from './Icon.vue'
+import ArchivePath from './ArchivePath.vue'
 
 // reveal: { path, preview } — show the file in the archive browser.
 // changed: a document left the archive.
@@ -108,9 +109,8 @@ onUnmounted(() => clearTimeout(searchTimer))
 <template>
   <div class="activity">
     <p class="hint">
-      What docifier filed recently, newest first. If a document ended up in the wrong place,
-      <b>send it back</b>: it returns to your input folder under the name it arrived with and
-      waits in the review queue, where you can pick the right folder.
+      Everything Docifier filed, newest first. Filed something in the wrong place?
+      <b>Send it back</b> and it returns to your Inbox to be filed again.
     </p>
 
     <div class="search">
@@ -126,18 +126,18 @@ onUnmounted(() => clearTimeout(searchTimer))
       </span>
     </div>
 
-    <p v-if="error" class="load-error">{{ error }}</p>
-    <p v-if="sentBack" class="success" role="status">
-      <b>{{ sentBack }}</b> is back in the
-      <RouterLink :to="{ name: 'queue' }">review queue</RouterLink>.
+    <p v-if="error" class="alert alert-danger">{{ error }}</p>
+    <p v-if="sentBack" class="alert alert-success" role="status">
+      <b>{{ sentBack }}</b> is back in your
+      <RouterLink :to="{ name: 'inbox' }">Inbox</RouterLink>.
       <button type="button" class="link" @click="sentBack = ''">Dismiss</button>
     </p>
 
-    <div v-if="loading" class="card skeleton" />
+    <div v-if="loading" class="skeleton" style="height: 160px" />
 
-    <div v-else-if="!items.length" class="card empty">
+    <div v-else-if="!items.length" class="card empty-state">
       <template v-if="q.trim()">Nothing filed matches “{{ q.trim() }}”.</template>
-      <template v-else>Nothing has been filed through docifier yet.</template>
+      <template v-else>Nothing has been filed through Docifier yet.</template>
     </div>
 
     <template v-else>
@@ -158,7 +158,7 @@ onUnmounted(() => clearTimeout(searchTimer))
                 :title="'Show in the archive browser below'"
                 @click="emit('reveal', { path: it.destination, preview: false })"
               >
-                <Icon name="folder" :size="14" /> {{ folderOf(it.destination) || 'Archive root' }}
+                <Icon name="folder" :size="14" /> <ArchivePath :path="folderOf(it.destination)" />
               </button>
               <p v-if="it.summary" class="summary">{{ it.summary }}</p>
               <p class="meta">
@@ -187,14 +187,14 @@ onUnmounted(() => clearTimeout(searchTimer))
             <div v-if="confirming === it.id" class="confirm">
               <p>
                 Move <b class="mono">{{ fileName(it.destination) }}</b> out of
-                <span class="mono">{{ folderOf(it.destination) || 'the archive root' }}</span>, back to your
-                input folder as <span class="mono">{{ it.originalName }}</span>, and into the review queue?
-                docifier also forgets this filing, so it doesn't learn from it.
+                <ArchivePath class="mono" :path="folderOf(it.destination)" /> and back
+                into your Inbox (as <span class="mono">{{ it.originalName }}</span>)? Docifier also forgets this
+                filing, so it doesn't learn from it.
               </p>
               <div class="confirm-actions">
                 <button type="button" class="btn btn-sm" :disabled="!!undoing[it.id]" @click="confirming = null">Cancel</button>
                 <button type="button" class="btn btn-sm btn-primary" :disabled="!!undoing[it.id]" @click="sendBack(it)">
-                  {{ undoing[it.id] ? 'Sending back…' : 'Send back to review' }}
+                  {{ undoing[it.id] ? 'Sending back…' : 'Send back to Inbox' }}
                 </button>
               </div>
             </div>
@@ -230,23 +230,7 @@ onUnmounted(() => clearTimeout(searchTimer))
   margin-bottom: 0.9rem;
 }
 
-.search input {
-  flex: 1;
-  min-width: 0;
-  padding: 0.5rem 0.7rem;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  font: inherit;
-  font-size: 0.88rem;
-}
 
-.search input:focus {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
 
 .count {
   flex: none;
@@ -255,25 +239,7 @@ onUnmounted(() => clearTimeout(searchTimer))
   white-space: nowrap;
 }
 
-.load-error {
-  color: var(--danger);
-  background: var(--danger-soft);
-  border: 1px solid var(--danger-border);
-  border-radius: var(--radius-sm);
-  padding: 0.6rem 0.9rem;
-  font-size: 0.88rem;
-  margin: 0 0 0.9rem;
-}
 
-.success {
-  color: var(--text);
-  background: var(--success-soft);
-  border: 1px solid var(--success);
-  border-radius: var(--radius-sm);
-  padding: 0.6rem 0.9rem;
-  font-size: 0.88rem;
-  margin: 0 0 0.9rem;
-}
 
 .link {
   border: none;
@@ -286,27 +252,8 @@ onUnmounted(() => clearTimeout(searchTimer))
   cursor: pointer;
 }
 
-.skeleton {
-  height: 160px;
-  background: linear-gradient(90deg, var(--surface) 25%, var(--surface-muted) 37%, var(--surface) 63%);
-  background-size: 400% 100%;
-  animation: shimmer 1.4s ease infinite;
-}
 
-@keyframes shimmer {
-  0% {
-    background-position: 100% 50%;
-  }
-  100% {
-    background-position: 0 50%;
-  }
-}
 
-.empty {
-  padding: 1rem 1.1rem;
-  color: var(--text-faint);
-  font-size: 0.88rem;
-}
 
 .day + .day {
   margin-top: 1rem;
@@ -434,7 +381,4 @@ onUnmounted(() => clearTimeout(searchTimer))
   margin-top: 0.8rem;
 }
 
-.mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-}
 </style>

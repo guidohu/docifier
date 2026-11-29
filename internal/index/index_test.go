@@ -17,6 +17,7 @@ import (
 	"docifier/internal/ollama"
 	"docifier/internal/storage"
 	"docifier/internal/store"
+	"docifier/internal/timing"
 )
 
 const alice = "alice"
@@ -375,7 +376,7 @@ func TestRunIndexesBreadthFirstAcrossFolders(t *testing.T) {
 
 	var started []string
 	_, err = Run(context.Background(), db, alice, ollama.New(embedSrv.URL), ocr.New(ocrSrv.URL), "embed-model", 0, 100, localFS(t, archiveRoot), Hooks{
-		Started: func(rel string) { started = append(started, rel) },
+		Started: func(rel string, _ *timing.Recorder) { started = append(started, rel) },
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)

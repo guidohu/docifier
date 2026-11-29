@@ -12,6 +12,7 @@ import (
 	"docifier/internal/ocr"
 	"docifier/internal/ollama"
 	"docifier/internal/store"
+	"docifier/internal/timing"
 )
 
 func openTestDB(t *testing.T) *store.DB {
@@ -224,17 +225,27 @@ func TestStopEndsAPausedRunAndKeepsWhatWasIndexed(t *testing.T) {
 	tr := &Tracker{}
 	tr.Start(db, alice, ollama.New(embedSrv.URL), ocr.New("http://127.0.0.1:1"), "m", 0, 100, localFS(t, root))
 	<-first
-	if cur := tr.Snapshot().Current; cur != "a.txt" && cur != "b.txt" {
+	cur := tr.Snapshot().Current
+	if cur != "a.txt" && cur != "b.txt" {
 		t.Errorf("current file = %q, want one of the archive's files", cur)
+	}
+	// Its steps so far: fetched, no text to read (not a PDF), being embedded.
+	if f := tr.Snapshot().File; f == nil || f.Path != cur || f.Running != timing.Embed || f.Done ||
+		len(f.Steps) < 2 || f.Steps[0].Name != timing.Fetch || f.Note == "" {
+		t.Errorf("file while embedding = %+v", f)
 	}
 	tr.Pause()
 	close(release)
 	waitFor(t, "the run to hold", func() bool { return !tr.Snapshot().Pausing })
+	// Held between two files: none is being read, the one just done is shown.
+	if st := tr.Snapshot(); st.Current != "" || st.File == nil || st.File.Path != cur || !st.File.Done || st.File.Running != "" {
+		t.Errorf("while paused: current %q, file %+v", st.Current, st.File)
+	}
 
 	tr.Stop()
 	st := tr.Snapshot()
-	if st.Current != "" {
-		t.Errorf("a stopped run still has a current file: %q", st.Current)
+	if st.Current != "" || st.File != nil {
+		t.Errorf("a stopped run still has a current file: %q, %+v", st.Current, st.File)
 	}
 	if st.Running || !st.LastStop || st.LastErr != "" {
 		t.Errorf("after stop: %+v", st)

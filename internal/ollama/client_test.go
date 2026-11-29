@@ -311,3 +311,38 @@ func TestTagsListsModelNames(t *testing.T) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 }
+
+// Chat keeps the whole exchange — settings, raw response and counts — for
+// the review UI's technical details.
+func TestChatReturnsTheExchange(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"message":{"content":"{\"a\":1}"},"done":true,"done_reason":"stop","eval_count":5,"prompt_eval_count":42}`))
+	}))
+	defer srv.Close()
+
+	ex, err := New(srv.URL).Chat(context.Background(), "m", "the prompt", [][]byte{{1}}, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ex.Model != "m" || ex.Prompt != "the prompt" || ex.Images != 1 || ex.Response != `{"a":1}` {
+		t.Errorf("exchange = %+v", ex)
+	}
+	if ex.DoneReason != "stop" || ex.PromptTokens != 42 || ex.ResponseTokens != 5 {
+		t.Errorf("counts = %q, %d, %d", ex.DoneReason, ex.PromptTokens, ex.ResponseTokens)
+	}
+	if ex.Options["format"] != "json" || ex.Options["num_ctx"] == nil || ex.Options["temperature"] == nil {
+		t.Errorf("options = %v", ex.Options)
+	}
+}
+
+func TestChatKeepsTheExchangeOfAFailedCall(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"message":{"content":""},"done":true,"done_reason":"length","eval_count":7}`))
+	}))
+	defer srv.Close()
+
+	ex, err := New(srv.URL).Chat(context.Background(), "m", "p", nil, false, nil)
+	if err == nil || ex.Prompt != "p" || ex.DoneReason != "length" || ex.ResponseTokens != 7 {
+		t.Errorf("got (%+v, %v)", ex, err)
+	}
+}

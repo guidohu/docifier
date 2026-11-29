@@ -87,9 +87,29 @@ type chatResponse struct {
 		Content  string `json:"content"`
 		Thinking string `json:"thinking"`
 	} `json:"message"`
-	Done       bool   `json:"done"`
-	DoneReason string `json:"done_reason"`
-	EvalCount  int    `json:"eval_count"`
+	Done            bool   `json:"done"`
+	DoneReason      string `json:"done_reason"`
+	EvalCount       int    `json:"eval_count"`
+	PromptEvalCount int    `json:"prompt_eval_count"`
+}
+
+// Exchange is one chat call as it happened: what was asked, with which
+// settings, and what came back. It is kept with a suggestion so the prompts
+// can be judged (and improved) against the model's actual answers.
+type Exchange struct {
+	Model  string
+	Prompt string
+	Images int // page images sent along (their content is not kept)
+	// Options are the request's settings besides the prompt, by their
+	// Ollama names: format, think, temperature, num_predict, num_ctx.
+	Options map[string]any
+
+	Response       string // the response text, exactly as the model wrote it
+	Thinking       string // hidden "thinking" output, if the model produced any
+	DoneReason     string // why generation stopped: "stop", "length", ...
+	PromptTokens   int    // tokens the prompt took (prompt_eval_count)
+	ResponseTokens int    // tokens generated (eval_count)
+	Duration       time.Duration
 }
 
 // Generate calls /api/chat with an optional set of page images and returns
@@ -111,6 +131,21 @@ type chatResponse struct {
 // received — enough for a caller to show the output being written live.
 // onProgress may be nil when the caller has nothing to report it to.
 func (c *Client) Generate(ctx context.Context, model, prompt string, images [][]byte, jsonMode bool, onProgress func(tokens int, textSoFar string)) (string, error) {
+	ex, err := c.Chat(ctx, model, prompt, images, jsonMode, onProgress)
+	if err != nil {
+		return "", err
+	}
+	return ex.Response, nil
+}
+
+// Chat is Generate returning the whole exchange instead of just the text.
+// The exchange is filled in as far as the call got, also when it fails, so
+// a failed call can be looked into as well.
+func (c *Client) Chat(ctx context.Context, model, prompt string, images [][]byte, jsonMode bool, onProgress func(tokens int, textSoFar string)) (ex Exchange, err error) {
+	started := time.Now()
+	ex = Exchange{Model: model, Prompt: prompt, Images: len(images)}
+	defer func() { ex.Duration = time.Since(started) }()
+
 	msg := chatMessage{Role: "user", Content: prompt}
 	for _, img := range images {
 		msg.Images = append(msg.Images, base64.StdEncoding.EncodeToString(img))
@@ -128,27 +163,32 @@ func (c *Client) Generate(ctx context.Context, model, prompt string, images [][]
 	req.Options.Temperature = 0
 	req.Options.NumPredict = DefaultNumPredict
 	req.Options.NumCtx = defaultNumCtx
+	ex.Options = map[string]any{"think": req.Think, "temperature": req.Options.Temperature,
+		"num_predict": req.Options.NumPredict, "num_ctx": req.Options.NumCtx}
+	if req.Format != "" {
+		ex.Options["format"] = req.Format
+	}
 
 	body, err := json.Marshal(req)
 	if err != nil {
-		return "", fmt.Errorf("marshal request: %w", err)
+		return ex, fmt.Errorf("marshal request: %w", err)
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/chat", bytes.NewReader(body))
 	if err != nil {
-		return "", fmt.Errorf("build request: %w", err)
+		return ex, fmt.Errorf("build request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.HTTP.Do(httpReq)
 	if err != nil {
-		return "", fmt.Errorf("call ollama (is it running on %s?): %w", c.BaseURL, err)
+		return ex, fmt.Errorf("call ollama (is it running on %s?): %w", c.BaseURL, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("ollama returned %s: %s", resp.Status, string(respBody))
+		return ex, fmt.Errorf("ollama returned %s: %s", resp.Status, string(respBody))
 	}
 
 	var text strings.Builder
@@ -165,21 +205,23 @@ func (c *Client) Generate(ctx context.Context, model, prompt string, images [][]
 		}
 		var chunk chatResponse
 		if err := json.Unmarshal(line, &chunk); err != nil {
-			return "", fmt.Errorf("decode streamed response: %w", err)
+			return ex, fmt.Errorf("decode streamed response: %w", err)
 		}
 		text.WriteString(chunk.Message.Content)
 		thinking.WriteString(chunk.Message.Thinking)
+		ex.Response, ex.Thinking = text.String(), thinking.String()
 		tokens++
 		if onProgress != nil {
 			onProgress(tokens, text.String())
 		}
 		if chunk.Done {
 			final = chunk
+			ex.DoneReason, ex.PromptTokens, ex.ResponseTokens = chunk.DoneReason, chunk.PromptEvalCount, chunk.EvalCount
 			break
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("read streamed response: %w", err)
+		return ex, fmt.Errorf("read streamed response: %w", err)
 	}
 
 	response := text.String()
@@ -204,11 +246,11 @@ func (c *Client) Generate(ctx context.Context, model, prompt string, images [][]
 		default:
 			hint = "tokens were generated but the response text still came back empty — unexpected"
 		}
-		return "", fmt.Errorf("ollama returned an empty response for model %q (done_reason=%q, eval_count=%d): %s",
+		return ex, fmt.Errorf("ollama returned an empty response for model %q (done_reason=%q, eval_count=%d): %s",
 			model, final.DoneReason, final.EvalCount, hint)
 	}
 
-	return response, nil
+	return ex, nil
 }
 
 type embedRequest struct {

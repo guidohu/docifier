@@ -36,3 +36,28 @@ export function day(iso) {
   else label = d.toLocaleDateString(undefined, { dateStyle: 'long' })
   return { key, label }
 }
+
+// A document date as docifier stores it ("2025-03-25", or just "2025-03")
+// written for people: "25 Mar 2025". Anything else is shown as it is.
+export function formatDocDate(s) {
+  const m = /^(\d{4})-(\d{2})(?:-(\d{2}))?$/.exec(s ?? '')
+  if (!m) return s ?? ''
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3] ?? 1))
+  if (Number.isNaN(d.getTime())) return s
+  return m[3]
+    ? d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
+    : d.toLocaleDateString(undefined, { month: 'short', year: 'numeric' })
+}
+
+// "just now", "5 min ago", "3 h ago", "yesterday", else the date. Takes
+// RFC 3339 or "2006-01-02 15:04:05" (local time).
+export function ago(s) {
+  const d = s ? new Date(s.includes('T') ? s : s.replace(' ', 'T')) : null
+  if (!d || Number.isNaN(d.getTime())) return ''
+  const sec = (Date.now() - d.getTime()) / 1000
+  if (sec < 60) return 'just now'
+  if (sec < 3600) return `${Math.floor(sec / 60)} min ago`
+  if (sec < 86400) return `${Math.floor(sec / 3600)} h ago`
+  if (sec < 172800) return 'yesterday'
+  return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
+}

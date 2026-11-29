@@ -1,14 +1,85 @@
 # Docifier
 
-Watches scanner output folders (on the server, in ownCloud, or shares a
-scanner delivers to over SMB), reads each new PDF, and suggests where it
-belongs in a document archive — a destination folder and a filename that
-follow the archive's existing conventions, including the date prefix its
-files use. Nothing moves until you approve it in a small web UI. Several
-people can use one installation: each logs in, and has their own upload
-folder and archive, either on the server or in their own ownCloud. Document
-content stays on your own machines (a local Ollama and OCR service do the
-reading); it is never sent to a third party.
+Docifier files your scanned paperwork for you. Scan a letter, an invoice or
+a contract into a folder; Docifier reads it, suggests where it belongs in
+your existing archive — the folder, the date and a filename that follow
+the conventions your archive already uses — and files it once you click
+**Accept**. Nothing moves without your OK, and every filing can be undone.
+
+Everything runs on your own machine: a local language model (Ollama) and a
+local text-recognition service read the documents. Nothing is sent to a
+third party. Several people can share one installation, each with their
+own archive and inbox.
+
+## Quick start (Docker Compose)
+
+You need Docker with Compose, about 10 GB of free disk space for the models,
+and a folder with your existing archive.
+
+1. **Get the code and a configuration file**
+
+   ```sh
+   git clone <this repository> docifier && cd docifier
+   cp .env.example .env
+   ```
+
+2. **Start it**
+
+   ```sh
+   docker compose up -d
+   ```
+
+   The **first start takes 5–15 minutes**: it downloads the language models
+   and the OCR engine. `docker compose ps` shows progress (`docifier` turns
+   *running* once everything is ready); `docker compose logs -f` shows the
+   details. Later starts take seconds.
+
+3. **Create your account** — open <http://localhost:8787>. As no user exists
+   yet, the page walks you through it: choose a username and password, copy
+   the line it gives you into `.env` (it replaces `DOCIFIER_USERS=`), and run
+   `docker compose up -d` again.
+
+4. **Log in and follow the setup checklist** — add your archive (or several),
+   then the folder new scans arrive in. Docifier starts reading your archive
+   in the background right away.
+
+5. **Scan something.** It appears in your **Inbox** within a minute.
+
+Your archive and inbox folders on this machine go into `./_tmp/data/<username>/`
+(see [Where things are stored](#where-things-are-stored)); folders in
+ownCloud and scanner shares (SMB) are set up in the app instead.
+
+> **Reaching it from other devices:** put Docifier behind an HTTPS reverse
+> proxy before opening it beyond your own machine — logins send passwords.
+
+## Using it
+
+- **Inbox** — new documents, like a mail inbox. Select one to see it next to
+  the suggestion: the **folder**, the **document date** and the **filename**,
+  each pre-filled. Click **Why?** next to any of them to see how it was
+  worked out (similar documents already filed, the dates found and how
+  likely each is, the naming pattern followed). **Will be filed as** shows
+  the exact result. **Accept** (<kbd>⌘/Ctrl</kbd>+<kbd>Enter</kbd>) files it
+  and moves on to the next; a message offers **Undo**. **Don't file** leaves
+  it in your inbox folder, listed under *Not filed*. <kbd>↑</kbd>/<kbd>↓</kbd>
+  move through the list.
+- **Archive** — how much of your archive Docifier has read (the *search
+  index*), with **Check for changes** after you've added or moved files
+  outside Docifier, and a browser for your archive. **Recently filed** lists
+  everything Docifier filed; **Send back to Inbox** undoes a filing: the file
+  returns to the inbox folder under the name it arrived with, and Docifier
+  forgets that filing so it doesn't learn from it. It refuses, changing
+  nothing, if the file was moved or renamed meanwhile or its old name is
+  taken.
+- **Status** — the pill in the top bar says whether Docifier is *Ready*,
+  busy (*Reading 2 documents*, *Indexing 40%*) or *Needs attention* (for
+  example, the language model isn't reachable). Click it for details.
+- **Settings** — your **Archive**, your **Inbox folders** (on the server, in
+  ownCloud, or a network share for a scanner), the **ownCloud** connection,
+  processing **Statistics**, and **System** (the shared engines and their
+  status).
+
+# Reference
 
 ## How it works
 
@@ -28,7 +99,7 @@ reading); it is never sent to a third party.
    similar filed documents. The folder's naming style — where its files put
    the date and how it is written — is read from those files and applied in
    code, together with the date you pick (see *Filenames* below).
-6. The suggestion lands in a review queue at `http://localhost:8787`. Only on
+6. The suggestion lands in your Inbox at `http://localhost:8787`. Only on
    accept does the file actually move.
 7. Every accepted correction is stored and used as a few-shot example for
    future suggestions, so it improves as you use it.
@@ -62,45 +133,10 @@ on to follow a date convention:
 - The date layout (`20250325_`, `160901_`, `…_2016-09-01`, `2016-09_`, …),
   its position and separator are read from the folder's existing filenames.
   If that folder has no dated file, the other similar files decide.
-- The date you pick on the review card (or the most likely one by default)
+- The date you pick in the Inbox (or the most likely one by default)
   is written in that layout. If no date was found in the document, today's
   date is offered, so a file in a dated folder still gets its prefix.
 - **No date** is always an option, and the filename can be edited freely.
-
-## Review UI
-
-- **Review queue** — each suggestion shows the page preview and, on wide
-  screens, the real PDF next to it (closable). Pick the folder from the
-  candidate chips, the date from the date chips, edit the filename, then
-  **Accept**, **Reject** or **Reprocess**.
-- **Why this suggestion?** — the similar documents and candidate folders it
-  was based on, and every prompt sent to the model (click one to read it in
-  full).
-- **Reprocess / Reprocess all** — run a document, or everything waiting,
-  through the pipeline again, e.g. after changing a model. Runs one document
-  at a time.
-- **Accepted** — documents docifier has moved into the archive, newest first.
-  **Undo** moves one back to the input folder under the name it arrived with,
-  forgets the catalog entry and the correction that move created, and puts the
-  document back in the review queue with its suggestion. It refuses, changing
-  nothing, if the file is no longer where it was put or its old name is taken
-  in the input folder. (Only documents accepted since this was added can be
-  undone; folders the move created are left in place.)
-- **Rejected** — rejected files stay in the input folder and are listed
-  here; they are not picked up again after a restart, only by a manual
-  **Reprocess**.
-- **Archive** — how many documents of the archive are indexed and how many
-  are not, and a browser for the archive. **Scan archive** lists it again to
-  update those numbers (nothing is indexed). **Index missing documents** reads
-  the ones not indexed yet; **Full re-index** reads everything again (e.g. after
-  changing the embedding model) and drops entries of files that are gone. A
-  running index can be **paused**, resumed or stopped; what is already indexed
-  stays, and suggestions keep using the index meanwhile. **Stats** in the
-  browser shows, under each file, when it was last indexed and how long each
-  step took (fetching, rendering pages, OCR, embedding, saving) — for files
-  indexed since docifier records this.
-- **Settings** — your input folders (on the server, in ownCloud, or SMB shares) and archive folders, and the logins of your SMB shares; the shared models are shown read-only. **Statistics** charts where processing time goes, step by step: one chart for indexing the archive, one for new documents in the review queue (which adds finding similar documents and the language model calls for date & summary and for the name and folder). Each file counts with its latest run.
-- **Log out** — top right; the page also shows who is logged in.
 
 ## Users and logging in
 
@@ -114,6 +150,7 @@ variable** — the username in plain text, the password only as an
 the complete entry (`alice:$$argon2id$$…` for `.env`) — the page also shows it
 ready to paste into each of the other places below. It works
 before any user exists. Alternatively, on the server: `docifier hash-password`
+(with Compose: `docker compose run --rm --no-deps docifier hash-password`)
 (reads the password from the terminal without echoing it, or from stdin).
 
 Because the page sends the password to the server to be hashed, use it
@@ -160,12 +197,13 @@ framed by other sites.
 
 ## Each user's folders
 
-After logging in for the first time a user lands on a short **setup
-wizard** (later: **Settings**), which has two parts:
+After logging in for the first time a user sees a short **setup
+checklist**: first the archive, then the inbox folder (both later under
+**Settings**):
 
-1. **Input folders** — the folders docifier **watches for new files**; each
-   new PDF shows up in the review queue with a suggestion where to file it.
-   *Add an input folder* opens a dialog that guides through the three kinds:
+1. **Inbox folders** (called *input folders* in older versions) — the folders docifier **watches for new files**; each
+   new PDF shows up in the Inbox with a suggestion where to file it.
+   *Add an inbox folder* opens a dialog that guides through the three kinds:
    - **Folder on this server** — pick a folder on the machine docifier runs
      on (inside the user's own folder when a local root is set, see below),
      or create one with *New folder*.
@@ -177,25 +215,30 @@ wizard** (later: **Settings**), which has two parts:
      the login to, can send documents to (see *SMB shares* below).
 
    A folder added in the dialog is saved straight away.
-2. **Archive folders** — the folders docifier **indexes** and where accepted
-   documents are **filed**: the user's existing, organized archives. They can
-   be **on the server** or **in ownCloud**, and must exist.
+2. **Archives** — each one a folder with already filed, organized documents,
+   for example a *Family* and a *Work* archive. Docifier **indexes** them and
+   **files** accepted documents into them. *Add an archive* opens a dialog: on
+   the server or in ownCloud, the archive's top folder, and its **name**. An
+   archive is added, renamed (*Rename*) or removed straight away; removing one
+   never touches its files.
 
 When a folder is in ownCloud, the **connection** (URL, username, app
 password, with a *Test connection* button) appears as a third part.
 
-**Several folders.** A user can have **any number of input folders and of
-archive folders** (up to 10 each), e.g. one per scanner, or a family and a work
-archive. With several, each folder is shown under a **name** (made up from its
-path unless you give one), and the folders are one tree: a suggestion to file
-into the *Finance* folder of the archive called *Family* is `Family/Finance`,
+**Several archives and inbox folders.** A user can have **up to 10 archives
+and up to 10 inbox folders**, e.g. a family and a work archive, or one inbox
+folder per scanner. Every archive has a **name** (made up from its path unless
+you give one). Suggestions then name the archive too — the Inbox reads
+*Will be filed in “Family” as: Finance/20250325_Invoice.pdf* — and internally
+the archives are one tree: the *Finance* folder of the archive *Family* is
+`Family/Finance`,
 and a scan found in the input folder *Hall* is `Hall/scan.pdf` (so two scans of
-the same name in different folders are two documents). The review card's folder
-field must then start with one of the archive names. With a single folder
+the same name in different folders are two documents). The Inbox's folder
+field must then start with one of the archive names. With a single archive
 nothing is prefixed.
 
 Adding, removing or renaming folders does not make docifier start over: the
-search index, the review queue, the undo history and past corrections are
+search index, the Inbox, the undo history and past corrections are
 re-mapped to the new names, so a second archive means indexing only that one.
 Items of a folder you remove go with it. Two folders must not be the same, an
 archive must not contain another, and an input folder must not be an archive
@@ -281,7 +324,7 @@ per user.
   overwrite or delete it (Samba maps them all to the same user). Give each
   sender a share of its own if they shouldn't see each other's documents.
   The inbox is what docifier watches as the input folder, so the scan
-  then shows up in the review queue like any other. Rejected scans stay in the
+  then shows up in the Inbox like any other. Rejected scans stay in the
   inbox, never on the share. Anything that isn't a PDF is deleted from the
   share and reported next to the folder in Settings.
 - **Every login is isolated.** One login opens exactly one share; users never
@@ -324,50 +367,11 @@ Samba sees only the shares (`smb/drop`), not the inboxes (`smb/inbox`). Notes:
   also follows which files Samba has open (inotify), so a file is never moved
   while the scanner still has it open.
 
-## Prerequisites
+## Docker Compose details
 
-- Go 1.27+ (see `go.mod`)
-- Node 20+ (only to build/change the frontend — see [web/README.md](web/README.md);
-  the built UI is committed so a plain `go build` works without Node too)
-- A C compiler (cgo is used for PDF rendering and SQLite) — Xcode Command
-  Line Tools on macOS, `build-essential` on Linux, a MinGW toolchain on
-  Windows.
-- [Ollama](https://ollama.com) running locally, with the models pulled:
-
-  ```sh
-  ollama pull qwen2.5:1.5b
-  ollama pull embeddinggemma
-  ```
-
-  Reading pages is the OCR sidecar's job, so the text model only rates
-  dates, summarizes and proposes a filename from a few similar, already-filed
-  examples — a small instruct model like `qwen2.5:1.5b` is plenty and keeps
-  memory use low; no vision capability is needed. A bigger model (e.g.
-  `qwen2.5:7b`) can be used if you have the headroom.
-- The OCR sidecar (`/ocrservice`, Python + Surya), needed for scanned PDFs
-  that have no text layer. Easiest via Docker (`docker compose up -d ocr`,
-  listens on `:8000`); without Docker:
-
-  ```sh
-  cd ocrservice
-  pip install torch --index-url https://download.pytorch.org/whl/cpu
-  pip install -r requirements.txt
-  uvicorn app:app --port 8000
-  ```
-
-  The first start downloads Surya's model weights, which takes a while.
-
-## Run with Docker Compose (recommended)
-
-This starts Ollama, pulls the two models on first run, starts the OCR
-sidecar, and starts docifier, all wired together.
-
-```sh
-cp .env.example .env
-# edit .env: set DOCIFIER_USERS (see "Users and logging in")
-
-docker compose up -d
-```
+`docker compose up -d` starts Ollama, pulls the two models on first run,
+starts the OCR sidecar, and starts docifier, all wired together (see
+[Quick start](#quick-start-docker-compose)).
 
 **Every `$` in the hash must be written `$$` in `.env`** (Compose reads
 `$name` as a variable; an undoubled hash shows up as warnings like `The
@@ -377,17 +381,18 @@ docker compose up -d
 
 To get the first hash, leave `DOCIFIER_USERS` empty for a moment, start
 docifier and open `http://localhost:8787/password`; or run
-`docker compose run --rm docifier hash-password`. Then log in at
+`docker compose run --rm --no-deps docifier hash-password`. Then log in at
 `http://localhost:8787`, choose your folders, and drop a PDF into your upload
 folder. Logs: `docker compose logs -f docifier`.
 
-Notes:
+### Where things are stored
+
 - Everything is stored in one host folder, `STORAGE_DIR` (default `./_tmp`
   in the project folder); delete it to start from scratch:
 
   | Folder | Contents |
   |---|---|
-  | `db/` | the catalog, review queue, users' settings and the key for stored ownCloud passwords |
+  | `db/` | the catalog, Inbox, users' settings and the key for stored ownCloud passwords |
   | `data/` | users' folders on the server |
   | `smb/` | SMB scanner shares, inboxes and logins |
   | `ollama/`, `ocr-models/` | the models (downloaded on first start) |
@@ -429,7 +434,7 @@ Notes:
 ### Upgrading from the single-user version
 
 Start the new version with at least one user. Everything the old version
-stored — its catalog, review queue, rejected files and corrections, and its
+stored — its catalog, Inbox, rejected files and corrections, and its
 upload/archive folders — is handed to the **first user** in the configuration
 (the file's order, then the environment's), once. Then:
 
@@ -472,6 +477,41 @@ until you make it public under the repository's *Packages* settings.
 
 ## Run from source (without Docker)
 
+### Prerequisites
+
+- Go 1.27+ (see `go.mod`)
+- Node 20+ (only to build/change the frontend — see [web/README.md](web/README.md);
+  the built UI is committed so a plain `go build` works without Node too)
+- A C compiler (cgo is used for PDF rendering and SQLite) — Xcode Command
+  Line Tools on macOS, `build-essential` on Linux, a MinGW toolchain on
+  Windows.
+- [Ollama](https://ollama.com) running locally, with the models pulled:
+
+  ```sh
+  ollama pull qwen2.5:1.5b
+  ollama pull embeddinggemma
+  ```
+
+  Reading pages is the OCR sidecar's job, so the text model only rates
+  dates, summarizes and proposes a filename from a few similar, already-filed
+  examples — a small instruct model like `qwen2.5:1.5b` is plenty and keeps
+  memory use low; no vision capability is needed. A bigger model (e.g.
+  `qwen2.5:7b`) can be used if you have the headroom.
+- The OCR sidecar (`/ocrservice`, Python + Surya), needed for scanned PDFs
+  that have no text layer. Easiest via Docker (`docker compose up -d ocr`,
+  listens on `:8000`); without Docker:
+
+  ```sh
+  cd ocrservice
+  pip install torch --index-url https://download.pytorch.org/whl/cpu
+  pip install -r requirements.txt
+  uvicorn app:app --port 8000
+  ```
+
+  The first start downloads Surya's model weights, which takes a while.
+
+### Build and run
+
 ```sh
 go build -o docifier ./cmd/docifier
 
@@ -513,7 +553,7 @@ in another for hot-reloading UI development against the real API.
 | `-ocr-host` | `http://localhost:8000` | OCR sidecar |
 | `-vision-model` | `qwen2.5:1.5b` | Text model used for date rating, summaries and filenames (the name is historical; no vision needed) |
 | `-embed-model` | `embeddinggemma` | Model used for retrieval embeddings |
-| `-http-addr` | `:8787` | Review UI address |
+| `-http-addr` | `:8787` | Web UI address |
 | `-max-pages` | `3` | Pages per document that are read (rendered and OCR'd) |
 | `-render-dpi` | `150` | DPI used when rendering pages to images |
 | `-top-k` | `8` | Similar archived documents retrieved as grounding |
@@ -531,7 +571,7 @@ flag beats the environment, which beats the file.
 ## Current scope
 
 Watcher → text extraction (text layer or OCR) → retrieval → date rating and
-filename suggestion → review → accept/reject/reprocess, with corrections
+filename suggestion → review in the Inbox → accept/don't file/suggest again, with corrections
 feeding back into future suggestions, for several users with their own
 folders (on the server, in ownCloud, or SMB shares for scanners). Not yet built:
 

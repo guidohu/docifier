@@ -49,12 +49,38 @@ type DateOption struct {
 	Filename    string  `json:"filename"`
 }
 
-// Prompt is one prompt sent to a language model, kept with the suggestion
-// so the review UI can show exactly what the model was asked.
+// Prompt is one prompt sent to a language model and what came back, kept
+// with the suggestion so the review UI can show exactly what the model was
+// asked and how it answered — the material for improving the prompts.
 type Prompt struct {
 	Name  string `json:"name"`  // what the prompt is for, e.g. "Dates and summary"
 	Model string `json:"model"` // the model it was sent to
 	Text  string `json:"text"`  // the full prompt, as sent
+	// Options are the request's other settings (format, temperature,
+	// num_ctx, ...), by their Ollama names.
+	Options map[string]any `json:"options,omitempty"`
+
+	Response       string `json:"response,omitempty"` // the raw response text, as the model wrote it
+	Thinking       string `json:"thinking,omitempty"` // hidden "thinking" output, if any
+	Error          string `json:"error,omitempty"`    // why the call failed or its answer couldn't be used
+	DoneReason     string `json:"doneReason,omitempty"`
+	PromptTokens   int    `json:"promptTokens,omitempty"`
+	ResponseTokens int    `json:"responseTokens,omitempty"`
+	DurationMS     int64  `json:"durationMs,omitempty"`
+}
+
+// exchangePrompt keeps a model call: what was sent (prompt, as built here)
+// and what came back; err, if set, is why the answer couldn't be used.
+func exchangePrompt(name, model, prompt string, ex ollama.Exchange, err error) Prompt {
+	p := Prompt{
+		Name: name, Model: model, Text: prompt, Options: ex.Options,
+		Response: ex.Response, Thinking: ex.Thinking, DoneReason: ex.DoneReason,
+		PromptTokens: ex.PromptTokens, ResponseTokens: ex.ResponseTokens, DurationMS: ex.Duration.Milliseconds(),
+	}
+	if err != nil {
+		p.Error = err.Error()
+	}
+	return p
 }
 
 // Analysis is what Analyze found out about a document.
@@ -343,15 +369,21 @@ func Analyze(ctx context.Context, client *ollama.Client, model, text string, max
 
 	intro, list := foundDatesSection(shown, len(found))
 	prompt := fmt.Sprintf(analyzePromptTemplate, intro, list, truncateRunes(text, maxChars))
-	result := Analysis{Dates: capDates(unrated), Prompt: Prompt{Name: "Dates and summary", Model: model, Text: prompt}}
-	resp, err := client.Generate(ctx, model, prompt, nil, true, onProgress)
+	const name = "Dates and summary"
+	result := Analysis{Dates: capDates(unrated)}
+	ex, err := client.Chat(ctx, model, prompt, nil, true, onProgress)
 	if err != nil {
-		return result, fmt.Errorf("analysis model: %w", err)
+		err = fmt.Errorf("analysis model: %w", err)
+		result.Prompt = exchangePrompt(name, model, prompt, ex, err)
+		return result, err
 	}
+	resp := ex.Response
 	var ar analyzeResponse
 	if err := json.Unmarshal([]byte(cleanJSON(resp)), &ar); err != nil {
+		result.Prompt = exchangePrompt(name, model, prompt, ex, fmt.Errorf("the response is not the JSON asked for: %w", err))
 		return result, fmt.Errorf("parse analysis as JSON: %w (raw: %s)", err, resp)
 	}
+	result.Prompt = exchangePrompt(name, model, prompt, ex, nil)
 
 	var dates []extract.DateCandidate
 	index := map[string]int{}
@@ -415,32 +447,47 @@ Respond with ONLY a JSON object (no markdown fences, no commentary):
 // filename. The date and extension are added in code, in the layout the
 // folder's existing filenames use (see namingStyle), because the model
 // can't be relied on to follow a date convention from instructions alone.
-const filenamePromptTemplate = `You are a filing assistant for a personal document archive. A new document just arrived and will most likely be filed in the folder below. Propose the descriptive part of its filename. The date and the file extension are added automatically afterwards, so leave them out.
+const filenamePromptTemplate = `You are naming a file for a personal document archive. A new document just arrived and will most likely be filed in the folder below. Propose only the descriptive part of its filename; the date and the file extension are added automatically afterwards.
 
-New document:
-- type: %s
-- summary: %s
-
-Most probable folder: %s
+Target folder: %s
 
 Descriptive parts of the filenames already in that folder (most similar first):
 %s
-All similar documents in the archive (path relative to the archive root, most similar first, with similarity from 0 to 1):
+Most similar documents in the whole archive (path relative to the archive root, most similar first, with similarity from 0 to 1):
 %s
-Rules:
-- Match the style of the descriptive parts above: language, capitalization, word separator and length. Where the new document is of the same kind as one of them, reuse its wording (for example another statement of the same account gets the same name).
-- Keep it short and generic. No dates, no reference, customer, account or invoice numbers, and no person names unless the examples contain them.
-- If a similar document is nearly identical (similarity above 0.98), reuse its descriptive part exactly.
+New document (for understanding only; do NOT copy this text into the name):
+- type: %s
+- content: %s
+
+How to decide:
+1. Usually the new document is the same kind as an existing one (another payslip, another statement of the same account, another invoice from the same company). Then the answer is that existing descriptive part, copied character for character.
+2. Only if no existing name fits, write a new one in the same style: same language, capitalization, word separator and similar length. Keep it short and generic.
+
+The existing names are the pattern to follow. Most names are just the kind of document ("Lohnabrechnung", "Kontoauszug") with no month, year, person name or reference number. Add such a part only if the existing names of that kind have one too, in the same position and form. The content text often mentions months, years and names; that alone is no reason to put them in the name.
+
+Example 1:
+Existing names: Kontoauszug, Steuererklaerung
+New document content: "Kontoauszug UBS Privatkonto März 2023 für Anna Muster"
+Answer: {"same_kind_as": "Kontoauszug", "name": "Kontoauszug", "rationale": "Another account statement; the existing names carry no month or person, so neither does this one."}
+
+Example 2:
+Existing names: Lohnabrechnung_Anna, Lohnabrechnung_Marco
+New document content: "Lohnabrechnung Juni 2021 für Marco Muster"
+Answer: {"same_kind_as": "Lohnabrechnung_Marco", "name": "Lohnabrechnung_Marco", "rationale": "The existing payslips include the first name, so the same pattern is kept."}
 
 Respond with ONLY a JSON object (no markdown fences, no commentary):
 {
+  "same_kind_as": "the existing descriptive part it matches, or \"\" if none",
   "name": "descriptive part only, without date and extension",
   "rationale": "one sentence explaining the name choice"
 }`
 
 type filenameResponse struct {
-	Name      string `json:"name"`
-	Rationale string `json:"rationale"`
+	// SameKindAs is asked before Name so the model commits to an existing
+	// example (if any) before writing the name. Unused in code for now.
+	SameKindAs string `json:"same_kind_as"`
+	Name       string `json:"name"`
+	Rationale  string `json:"rationale"`
 }
 
 // Suggest proposes a destination for a new document. When retrieval found
@@ -460,10 +507,11 @@ func Suggest(ctx context.Context, client *ollama.Client, model string, doc *extr
 
 	if len(candidates) == 0 {
 		prompt := fmt.Sprintf(fallbackPromptTemplate, doc.DocType, doc.DocDate, doc.Summary)
-		resp, err := client.Generate(ctx, model, prompt, nil, true, onProgress)
+		ex, err := client.Chat(ctx, model, prompt, nil, true, onProgress)
 		if err != nil {
 			return nil, fmt.Errorf("suggestion model: %w", err)
 		}
+		resp := ex.Response
 		var s Suggestion
 		if err := json.Unmarshal([]byte(cleanJSON(resp)), &s); err != nil {
 			return nil, fmt.Errorf("parse suggestion as JSON: %w (raw: %s)", err, resp)
@@ -471,7 +519,7 @@ func Suggest(ctx context.Context, client *ollama.Client, model string, doc *extr
 		if s.SuggestedDir != "" {
 			s.Candidates = []DirCandidate{{Dir: s.SuggestedDir}}
 		}
-		s.Prompt = Prompt{Name: "Folder and filename (archive is empty)", Model: model, Text: prompt}
+		s.Prompt = exchangePrompt("Folder and filename (archive is empty)", model, prompt, ex, nil)
 		return &s, nil
 	}
 
@@ -487,11 +535,12 @@ func Suggest(ctx context.Context, client *ollama.Client, model string, doc *extr
 		fmt.Fprintf(&bits, "- %s\n", name)
 	}
 
-	prompt := fmt.Sprintf(filenamePromptTemplate, doc.DocType, doc.Summary, orRoot(top.Dir), bits.String(), similar.String())
-	resp, err := client.Generate(ctx, model, prompt, nil, true, onProgress)
+	prompt := fmt.Sprintf(filenamePromptTemplate, orRoot(top.Dir), bits.String(), similar.String(), doc.DocType, doc.Summary)
+	ex, err := client.Chat(ctx, model, prompt, nil, true, onProgress)
 	if err != nil {
 		return nil, fmt.Errorf("suggestion model: %w", err)
 	}
+	resp := ex.Response
 
 	var fr filenameResponse
 	if err := json.Unmarshal([]byte(cleanJSON(resp)), &fr); err != nil {
@@ -512,7 +561,7 @@ func Suggest(ctx context.Context, client *ollama.Client, model string, doc *extr
 		DateOptions:       dateOptions,
 		SuggestedDir:      top.Dir,
 		SuggestedFilename: filename,
-		Prompt:            Prompt{Name: "Filename", Model: model, Text: prompt},
+		Prompt:            exchangePrompt("Filename", model, prompt, ex, nil),
 		Rationale:         fr.Rationale,
 		Confidence:        top.Score,
 	}, nil

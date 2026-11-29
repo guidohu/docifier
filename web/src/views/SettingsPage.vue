@@ -2,11 +2,15 @@
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { RouterLink, onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import FolderPicker from '../components/FolderPicker.vue'
-import AddUploadDialog from '../components/AddUploadDialog.vue'
+import AddFolderDialog from '../components/AddFolderDialog.vue'
 import IndexCard from '../components/IndexCard.vue'
+import Icon from '../components/Icon.vue'
 import ProcessingStats from '../components/ProcessingStats.vue'
-import { browse, resetSmbPassword, saveSettings } from '../api.js'
+import SetupChecklist from '../components/SetupChecklist.vue'
+import { browse, browseArchive, resetSmbPassword, saveSettings } from '../api.js'
 import { settingsState, applySettings } from '../settingsStore.js'
+import { refreshStatus, statusState } from '../statusStore.js'
+import { confirmDialog, toast } from '../ui.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -18,7 +22,9 @@ const maxFolders = 10
 // server's administrator set — plus Statistics, which only shows how long
 // processing takes. Saving one tab sends the other tabs as they were saved,
 // so unsaved edits elsewhere are neither saved nor lost.
-const tabIds = ['connections', 'uploads', 'archives', 'statistics', 'server']
+const tabIds = ['archives', 'inbox', 'owncloud', 'statistics', 'system']
+// Earlier names of the tabs, so old links still work.
+const oldTabIds = { uploads: 'inbox', connections: 'owncloud', server: 'system' }
 
 // Every folder chooses where it is: on the server, in the user's ownCloud,
 // or (upload folders only, if the server offers it) a scanner folder reached
@@ -52,23 +58,23 @@ const addingUpload = ref(false)
 // A connection entered in the add-upload dialog, saved with the new folder.
 const pendingConn = ref(null)
 
-// A user who has set nothing up yet gets a short welcome.
-const isWizard = computed(() => settingsState.uploads.length === 0 && settingsState.archives.length === 0 && !settingsState.owncloud.url)
+// Until there is an archive and an inbox folder, the setup checklist leads.
+const isWizard = computed(() => settingsState.uploads.length === 0 || settingsState.archives.length === 0)
 const passwordSet = computed(() => settingsState.owncloud.passwordSet)
 
 // --- tabs ---
 
 // Without a tab in the address, open the first thing still missing.
 function defaultTab() {
-  if (!settingsState.uploads.length) return 'uploads'
   if (!settingsState.archives.length) return 'archives'
-  return 'connections'
+  if (!settingsState.uploads.length) return 'inbox'
+  return 'archives'
 }
 const tab = computed(() => (tabIds.includes(route.params.section) ? route.params.section : ''))
 watch(
   () => route.params.section,
   (s) => {
-    if (route.name === 'settings' && !tabIds.includes(s)) router.replace({ name: 'settings', params: { section: defaultTab() } })
+    if (route.name === 'settings' && !tabIds.includes(s)) router.replace({ name: 'settings', params: { section: oldTabIds[s] ?? defaultTab() } })
   },
   { immediate: true },
 )
@@ -114,16 +120,18 @@ async function testConnection() {
 }
 
 async function removeConnection() {
-  if (!window.confirm('Remove the ownCloud connection? Its saved app password is deleted.')) return
+  const ok = await confirmDialog({
+    title: 'Remove the ownCloud connection?',
+    message: 'Its saved app password is deleted. You can connect again at any time.',
+    confirmLabel: 'Remove connection',
+    danger: true,
+  })
+  if (!ok) return
   await save('connections', { owncloud: { url: '', username: '', password: '' } })
 }
 
 // --- folders ---
 
-const archiveKinds = [
-  { value: 'local', label: 'On the server' },
-  { value: 'owncloud', label: 'In ownCloud' },
-]
 const kindLabels = { local: 'Server', owncloud: 'ownCloud', smb: 'Share (SMB)' }
 
 const copyFolders = (list) =>
@@ -141,17 +149,6 @@ function loadTab(which) {
   }
 }
 
-// Changing a row's kind starts it empty, unless it goes back to what was saved.
-function changeKind(r, kind) {
-  r.kind = kind
-  if (r.saved && r.saved.kind === kind) {
-    r.path = r.saved.path
-    r.smb = r.saved.smb
-  } else {
-    r.path = ''
-    r.smb = null
-  }
-}
 
 function addFolder(which) {
   const list = form[which]
@@ -166,9 +163,28 @@ function addFolder(which) {
 const isBlank = (r) => r.kind !== 'smb' && !r.path.trim()
 const canRemove = (which) => which === 'uploads' || form[which].length > 1 || !isBlank(form[which][0])
 
-function removeFolder(which, i) {
+// An inbox folder is removed at once (it was added at once, too), after
+// asking; archive rows are edited in place and saved with Save.
+async function removeFolder(which, i) {
   const list = form[which]
-  if (which === 'uploads' || list.length > 1) list.splice(i, 1)
+  if (which === 'uploads') {
+    const r = list[i]
+    const name = r.name || suggestedName(r) || r.path
+    const ok = await confirmDialog({
+      title: `Remove the inbox folder “${name}”?`,
+      message: r.kind === 'smb'
+        ? 'Its network share and login are deleted, so the scanner can no longer deliver to it. Documents from it that you chose not to file are deleted too.'
+        : 'Docifier stops watching it. The folder and the files in it are left as they are.',
+      confirmLabel: 'Remove folder',
+      danger: true,
+    })
+    if (!ok) return
+    list.splice(i, 1)
+    await save('uploads')
+    if (saveError.uploads) loadTab('uploads')
+    return
+  }
+  if (list.length > 1) list.splice(i, 1)
   else if (!isBlank(list[0])) list.splice(0, 1, row('local'))
 }
 
@@ -195,6 +211,103 @@ async function addUpload(f) {
   await save('uploads', pendingConn.value ? { owncloud: pendingConn.value } : {})
 }
 
+// --- archives ---
+// Each archive is added with the dialog, renamed or removed in place, and
+// every change is saved at once — like inbox folders.
+
+const addingArchive = ref(false)
+const takenArchives = computed(() => settingsState.archives.map((a) => `${a.kind}:${a.path}`))
+const renaming = reactive({ index: -1, value: '' })
+// How much of each archive is indexed, by name: { indexed, total }.
+const archiveStats = ref({})
+
+async function loadArchiveStats() {
+  const list = settingsState.archives
+  if (!list.length) return (archiveStats.value = {})
+  try {
+    if (list.length > 1) {
+      // With several, the top of the archive tree lists the archives.
+      // (An ownCloud archive has counts only once the archive was checked.)
+      const res = await browseArchive('')
+      const out = {}
+      for (const e of res.entries ?? []) {
+        if (e.isDir && e.index) out[e.name] = { indexed: e.indexedFiles ?? 0, total: e.totalFiles ?? 0 }
+      }
+      archiveStats.value = out
+    } else {
+      const s = statusState.index
+      archiveStats.value = s ? { [list[0].name]: { indexed: s.scanned ? s.indexed : s.catalogCount ?? 0, total: s.scanned ? s.files : null } } : {}
+    }
+  } catch {
+    archiveStats.value = {}
+  }
+}
+
+function openAddArchive() {
+  pendingConn.value = null
+  addingArchive.value = true
+}
+
+async function addArchive(f) {
+  if (settingsState.archives.length >= maxFolders) return
+  form.archives = [...copyFolders(settingsState.archives), { ...row(f.kind), path: f.path, name: f.name }]
+  addingArchive.value = false
+  await save('archives', pendingConn.value ? { owncloud: pendingConn.value } : {})
+  pendingConn.value = null
+  if (saveError.archives) loadTab('archives')
+  loadArchiveStats()
+}
+
+function startRename(i) {
+  renaming.index = i
+  renaming.value = settingsState.archives[i].name
+}
+
+async function commitRename(i) {
+  const name = renaming.value.trim()
+  if (!name || name === settingsState.archives[i].name) {
+    renaming.index = -1
+    return
+  }
+  form.archives = copyFolders(settingsState.archives)
+  form.archives[i].name = name
+  await save('archives')
+  if (saveError.archives) loadTab('archives')
+  else renaming.index = -1
+  loadArchiveStats()
+}
+
+async function removeArchive(i) {
+  const a = settingsState.archives[i]
+  const ok = await confirmDialog({
+    title: `Remove the archive “${a.name}”?`,
+    message: 'Docifier stops using it: it is no longer suggested, and what was read from it is dropped from the index.',
+    details: ['The folder and your documents in it are not touched.', 'You can add it again later; it is then read again.'],
+    confirmLabel: 'Remove archive',
+    danger: true,
+  })
+  if (!ok) return
+  form.archives = copyFolders(settingsState.archives).filter((_, j) => j !== i)
+  await save('archives')
+  if (saveError.archives) loadTab('archives')
+  loadArchiveStats()
+}
+
+watch(
+  () => tab.value === 'archives' && settingsState.archives.length,
+  (on) => on && loadArchiveStats(),
+  { immediate: true },
+)
+
+function statsText(a) {
+  const st = archiveStats.value[a.name]
+  if (!st) return ''
+  if (st.total === null || st.total === undefined) return `${st.indexed.toLocaleString()} documents indexed`
+  if (!st.total) return 'No documents yet'
+  if (st.indexed >= st.total) return `${st.total.toLocaleString()} documents, all indexed`
+  return `${st.indexed.toLocaleString()} of ${st.total.toLocaleString()} documents indexed`
+}
+
 // What a folder will be called if its name is left empty: the last part of
 // its path, or "Scanner" for an SMB folder.
 function suggestedName(r) {
@@ -212,9 +325,11 @@ const showName = (which, r) => form[which].length > 1 || r.kind === 'smb'
 // A row left empty is no folder yet and is skipped (so the connection can be
 // saved on its own); the top of an ownCloud account is written "/". An SMB
 // row is always a folder: a new one gets its login when saved.
-function folderPayload(list) {
+// Archives always keep their name (even a single one is "Family" or
+// "Work"); inbox folders only need one when there are several.
+function folderPayload(list, { alwaysName = false } = {}) {
   const rows = list.filter((r) => r.kind === 'smb' || r.path.trim())
-  return rows.map((r) => ({ kind: r.kind, path: r.path.trim(), name: rows.length > 1 || r.kind === 'smb' ? (r.name ?? '').trim() : '' }))
+  return rows.map((r) => ({ kind: r.kind, path: r.path.trim(), name: alwaysName || rows.length > 1 || r.kind === 'smb' ? (r.name ?? '').trim() : '' }))
 }
 
 // Which tabs have changes that aren't saved yet.
@@ -224,7 +339,7 @@ const dirty = computed(() => ({
     form.owncloud.username.trim() !== settingsState.owncloud.username ||
     !!form.owncloud.password,
   uploads: JSON.stringify(folderPayload(form.uploads)) !== JSON.stringify(folderPayload(settingsState.uploads)),
-  archives: JSON.stringify(folderPayload(form.archives)) !== JSON.stringify(folderPayload(settingsState.archives)),
+  archives: JSON.stringify(folderPayload(form.archives, { alwaysName: true })) !== JSON.stringify(folderPayload(settingsState.archives, { alwaysName: true })),
 }))
 const anyDirty = computed(() => Object.values(dirty.value).some(Boolean))
 
@@ -242,10 +357,11 @@ async function save(which, { owncloud } = {}) {
   saveError[which] = ''
   savedTab.value = ''
   const wasDirty = { ...dirty.value }
+  const wasSetup = isWizard.value
   try {
     const { newSmbLogins, ...result } = await saveSettings({
       uploads: folderPayload(which === 'uploads' ? form.uploads : settingsState.uploads),
-      archives: folderPayload(which === 'archives' ? form.archives : settingsState.archives),
+      archives: folderPayload(which === 'archives' ? form.archives : settingsState.archives, { alwaysName: true }),
       owncloud: owncloud ?? (which === 'connections' ? { ...form.owncloud } : savedConn.value),
     })
     applySettings(result)
@@ -255,7 +371,15 @@ async function save(which, { owncloud } = {}) {
       if (t === which || !wasDirty[t]) loadTab(t)
     }
     savedTab.value = which
+    refreshStatus()
     if (newSmbLogins?.length) await showLogins(newSmbLogins)
+    // The well-lit path: after the archive, on to the inbox folder.
+    if (which === 'archives' && settingsState.archives.length && !settingsState.uploads.length) {
+      toast('Archive saved — Docifier is reading it in the background. Next: where do new documents arrive?', { tone: 'success' })
+      router.replace({ name: 'settings', params: { section: 'inbox' } })
+    } else if (which === 'uploads' && wasSetup && settingsState.archives.length && settingsState.uploads.length) {
+      toast("You're all set. New documents will appear in your Inbox.", { tone: 'success', action: { label: 'Go to Inbox', run: () => router.push('/') } })
+    }
   } catch (e) {
     saveError[which] = e.message || 'Failed to save settings.'
   } finally {
@@ -264,9 +388,11 @@ async function save(which, { owncloud } = {}) {
 }
 
 async function newPassword(r) {
-  const ok = window.confirm(
-    `Create a new password for "${r.name || r.path}"? The current one stops working, so the scanner can't deliver to this folder until you enter the new one.`,
-  )
+  const ok = await confirmDialog({
+    title: `New password for “${r.name || r.path}”?`,
+    message: "The current password stops working, so the scanner can't deliver to this folder until you enter the new one.",
+    confirmLabel: 'Create new password',
+  })
   if (!ok) return
   resetting.value = r.path
   saveError.uploads = ''
@@ -295,35 +421,40 @@ async function copy(text, key) {
 // A "Saved" message belongs to the tab it was shown on.
 watch(tab, () => (savedTab.value = ''))
 
-onBeforeRouteLeave(() => {
-  if (anyDirty.value && !window.confirm('Some settings are not saved yet. Leave anyway?')) return false
+onBeforeRouteLeave(async () => {
+  if (!anyDirty.value) return true
+  return confirmDialog({
+    title: 'Leave without saving?',
+    message: 'Some changes on this page are not saved yet.',
+    confirmLabel: 'Leave without saving',
+    cancelLabel: 'Stay',
+  })
 })
 
 // App.vue only shows a page once the settings are loaded.
 for (const t of ['connections', 'uploads', 'archives']) loadTab(t)
 
 const tabs = computed(() => [
-  { id: 'connections', label: 'Connections' },
-  { id: 'uploads', label: 'Uploads', count: settingsState.uploads.length, required: true },
-  { id: 'archives', label: 'Archives', count: settingsState.archives.length, required: true },
+  { id: 'archives', label: 'Archives', list: 'archives', count: settingsState.archives.length, required: true },
+  { id: 'inbox', label: 'Inbox folders', list: 'uploads', count: settingsState.uploads.length, required: true },
+  { id: 'owncloud', label: 'ownCloud', list: 'connections' },
   { id: 'statistics', label: 'Statistics' },
-  { id: 'server', label: 'Server' },
+  { id: 'system', label: 'System' },
 ])
 
+function engineText(e) {
+  if (!e) return { cls: 'pill', text: 'Checking…' }
+  if (e.ok) return { cls: 'pill pill-ok', text: 'Ready' }
+  return { cls: 'pill pill-err', text: e.error || 'Not reachable' }
+}
+
 const folderSections = {
-  uploads: {
+  inbox: {
     which: 'uploads',
-    title: 'Input folders',
-    one: 'input folder',
+    title: 'Inbox folders',
+    one: 'inbox folder',
     local: ['/path/to/scanner/input', '/path/to/another/input'],
     cloud: ['Scans', 'Scans/Hall'],
-  },
-  archives: {
-    which: 'archives',
-    title: 'Archive folders',
-    one: 'archive folder',
-    local: ['/path/to/existing/archive', '/path/to/another/archive'],
-    cloud: ['Documents/Archive', 'Documents/Work'],
   },
 }
 const sec = computed(() => folderSections[tab.value] ?? null)
@@ -331,23 +462,22 @@ const sec = computed(() => folderSections[tab.value] ?? null)
 
 <template>
   <div>
-    <div v-if="isWizard" class="welcome card">
-      <h1>Welcome to Docifier</h1>
-      <p>
-        Before it can watch for new documents and suggest where to file them, it needs to know which
-        folders to watch (<em>Uploads</em>) and where your document archive is (<em>Archives</em>). If
-        either is in your ownCloud, you can connect it right there or under <em>Connections</em>. You
-        can change all of this again later.
-      </p>
+    <div class="page-header">
+      <div>
+        <h1>{{ isWizard ? 'Welcome to Docifier' : 'Settings' }}</h1>
+        <p v-if="!isWizard">Your folders and connections. Changes apply right away.</p>
+      </div>
     </div>
-    <h1 v-else>Settings</h1>
 
-    <p v-if="settingsState.problem" class="problem card">
-      A folder can't be used right now: {{ settingsState.problem }}
+    <SetupChecklist v-if="isWizard" compact />
+
+    <p v-if="settingsState.problem" class="alert alert-danger">
+      <Icon name="alert" />
+      <span class="alert-body"><strong>A folder can't be used right now.</strong> {{ settingsState.problem }}</span>
     </p>
 
-    <p v-if="settingsState.warning" class="warning card" role="status">
-      <strong>Warning:</strong> {{ settingsState.warning }}
+    <p v-if="settingsState.warning && !isWizard" class="alert alert-warning" role="status">
+      <Icon name="alert" /><span class="alert-body">{{ settingsState.warning }}</span>
     </p>
 
     <nav class="tabs" aria-label="Settings sections">
@@ -361,23 +491,23 @@ const sec = computed(() => folderSections[tab.value] ?? null)
         :aria-current="tab === t.id ? 'page' : undefined"
       >
         {{ t.label }}
-        <span v-if="t.required && !t.count" class="badge attention" title="Nothing set up yet">!</span>
+        <span v-if="t.required && !t.count" class="badge attention" title="Not set up yet">!</span>
         <span v-else-if="t.count" class="badge">{{ t.count }}</span>
-        <span v-if="dirty[t.id]" class="unsaved" title="Unsaved changes" aria-label="Unsaved changes"></span>
+        <span v-if="t.list && dirty[t.list]" class="unsaved" title="Unsaved changes" aria-label="Unsaved changes"></span>
       </RouterLink>
     </nav>
 
     <!-- Connections: the ownCloud account. -->
-    <form v-if="tab === 'connections'" class="card panel" @submit.prevent="save('connections')">
+    <form v-if="tab === 'owncloud'" class="card panel" @submit.prevent="save('connections')">
       <div class="panel-head">
         <div>
           <h2>ownCloud</h2>
           <p class="intro">
-            Folders in your ownCloud can be used as input folders and as archive folders. docifier
-            reaches your ownCloud over WebDAV.
+            Only needed if your archive or an inbox folder is in ownCloud. Docifier reaches it over
+            WebDAV with an app password.
           </p>
         </div>
-        <span v-if="savedConnReady" class="pill ok">Connected</span>
+        <span v-if="savedConnReady" class="pill pill-ok"><span class="dot" />Connected</span>
         <span v-else class="pill">Not connected</span>
       </div>
 
@@ -395,7 +525,7 @@ const sec = computed(() => folderSections[tab.value] ?? null)
           <code>https://&lt;domain&gt;/remote.php/dav/files/&lt;username&gt;/</code> works too). In
           ownCloud's web interface, Files → Settings shows it. ownCloud folders are relative to it.
         </p>
-        <input id="oc-url" v-model="form.owncloud.url" type="text" placeholder="https://<domain>/remote.php/webdav" autocomplete="off" spellcheck="false" />
+        <input id="oc-url" v-model="form.owncloud.url" type="text" class="mono" placeholder="https://<domain>/remote.php/webdav" autocomplete="off" spellcheck="false" />
       </div>
       <div class="field">
         <label for="oc-user">ownCloud username</label>
@@ -442,9 +572,101 @@ const sec = computed(() => folderSections[tab.value] ?? null)
     </form>
 
     <!-- Uploads and archives: a list of folders each. -->
+    <!-- Archives: each one a named place where documents are filed. -->
+    <template v-else-if="tab === 'archives'">
+      <section class="card panel">
+        <div class="panel-head">
+          <div>
+            <h2>Archives</h2>
+            <p class="intro">
+              Where your documents are filed, each sorted into its own subfolders — for example a family and a work
+              archive. Docifier reads your archives to learn how you organize things, suggests the archive and folder
+              for every new document, and files it there.
+            </p>
+          </div>
+        </div>
+
+        <ul v-if="settingsState.archives.length" class="archive-list">
+          <li v-for="(a, i) in settingsState.archives" :key="a.kind + ':' + a.path" class="archive-item">
+            <span class="archive-icon"><Icon :name="a.kind === 'owncloud' ? 'cloud' : 'archive'" :size="20" /></span>
+            <div class="archive-main">
+              <form v-if="renaming.index === i" class="rename" @submit.prevent="commitRename(i)" @keydown.esc="renaming.index = -1">
+                <input
+                  v-model="renaming.value"
+                  type="text"
+                  maxlength="64"
+                  autocomplete="off"
+                  spellcheck="false"
+                  :aria-label="`New name for ${a.name}`"
+                  autofocus
+                />
+                <button type="submit" class="btn btn-primary btn-sm" :disabled="!!saving || !renaming.value.trim()">Save</button>
+                <button type="button" class="btn btn-sm" @click="renaming.index = -1">Cancel</button>
+              </form>
+              <strong v-else class="archive-name">{{ a.name }}</strong>
+              <span class="archive-where">
+                {{ a.kind === 'owncloud' ? 'In ownCloud' : 'On this server' }} · <span class="mono">{{ a.path }}</span>
+              </span>
+              <span v-if="statsText(a)" class="archive-stats">{{ statsText(a) }}</span>
+            </div>
+            <div v-if="renaming.index !== i" class="archive-actions">
+              <button type="button" class="btn btn-ghost btn-sm" :disabled="!!saving" @click="startRename(i)">Rename</button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm btn-icon"
+                :disabled="!!saving"
+                :aria-label="`Remove ${a.name}`"
+                title="Remove this archive"
+                @click="removeArchive(i)"
+              ><Icon name="trash" /></button>
+            </div>
+          </li>
+        </ul>
+        <div v-else class="archive-empty">
+          <Icon name="archive" :size="28" />
+          <strong>No archive yet</strong>
+          <span>Add the folder where your documents are already filed.</span>
+        </div>
+
+        <div class="archive-add">
+          <button
+            type="button"
+            class="btn"
+            :class="{ 'btn-primary': !settingsState.archives.length }"
+            :disabled="settingsState.archives.length >= maxFolders || !!saving"
+            @click="openAddArchive"
+          >
+            <Icon name="plus" :size="14" /> {{ settingsState.archives.length ? 'Add another archive' : 'Add an archive' }}
+          </button>
+        </div>
+
+        <p v-if="settingsState.archives.length > 1" class="note">
+          With several archives, each suggestion names the archive too, like <em>{{ settingsState.archives[0].name }} › Finance</em>.
+          Renaming an archive keeps everything filed, indexed and learned.
+        </p>
+        <p v-if="saveError.archives" class="error-text">{{ saveError.archives }}</p>
+        <p v-if="saving === 'archives'" class="faint">Checking and saving…</p>
+      </section>
+
+      <IndexCard v-if="settingsState.archives.length" />
+
+      <AddFolderDialog
+        v-if="addingArchive"
+        role="archive"
+        :local-root="settingsState.localRoot"
+        :connection="uploadConn"
+        :connection-ready="uploadConnReady"
+        :password-set="passwordSet"
+        :taken="takenArchives"
+        @connect="pendingConn = $event"
+        @add="addArchive"
+        @close="addingArchive = false; pendingConn = null"
+      />
+    </template>
+
     <template v-else-if="sec">
       <section v-if="sec.which === 'uploads' && newLogins.length" ref="loginsCard" class="card logins" role="status">
-        <h2>Enter {{ newLogins.length === 1 ? 'this login' : 'these logins' }} in your scanner now</h2>
+        <h2><Icon name="printer" /> Enter {{ newLogins.length === 1 ? 'this login' : 'these logins' }} in your scanner now</h2>
         <p class="hint">
           The password is shown only this once and is not stored anywhere. If you lose it, create a
           new one with <em>New password</em> next to the folder.
@@ -483,15 +705,15 @@ const sec = computed(() => folderSections[tab.value] ?? null)
           <div>
             <h2>{{ sec.title }}</h2>
             <p v-if="sec.which === 'uploads'" class="intro">
-              The folders docifier watches for new files. Each new PDF is read and shows up in your
-              review queue with a suggestion where to file it. A folder can be on this server, in your
-              ownCloud<template v-if="settingsState.smbEnabled">, or a new SMB share that you can give
-              to a scanner or to other people so they can send you documents</template>.
+              Where new documents arrive — the folder your scanner or phone saves to. Every new PDF
+              in it shows up in your Inbox with a suggestion where to file it. A folder can be on this
+              server, in your ownCloud<template v-if="settingsState.smbEnabled">, or a network share
+              your scanner sends to directly</template>.
             </p>
             <p v-else class="intro">
-              Your existing, already organized archives: docifier indexes them, learns from how they
-              are organized to suggest where new documents belong, and files accepted documents
-              there. They can be on this server or in your ownCloud, and must already exist.
+              The folder where your documents are already filed, sorted into subfolders. Docifier reads
+              it to learn how you organize things, and files accepted documents into it. It can be on
+              this server or in your ownCloud and must already exist.
             </p>
           </div>
         </div>
@@ -511,16 +733,7 @@ const sec = computed(() => folderSections[tab.value] ?? null)
                 spellcheck="false"
                 title="What this folder is called. With several folders, each is shown under its name, like Family/Finance. An SMB share and its login are named after it."
               />
-              <span v-if="sec.which === 'uploads'" class="kind-label">{{ kindLabels[r.kind] ?? r.kind }}</span>
-              <select
-                v-else
-                :value="r.kind"
-                class="kind-select"
-                :aria-label="`Where ${sec.one} ${i + 1} is`"
-                @change="changeKind(r, $event.target.value)"
-              >
-                <option v-for="k in archiveKinds" :key="k.value" :value="k.value">{{ k.label }}</option>
-              </select>
+              <span class="kind-label">{{ kindLabels[r.kind] ?? r.kind }}</span>
 
               <template v-if="r.kind === 'smb'">
                 <div class="smb-info">
@@ -543,7 +756,7 @@ const sec = computed(() => folderSections[tab.value] ?? null)
                 <input
                   v-model="r.path"
                   type="text"
-                  class="path"
+                  class="path mono"
                   :placeholder="(r.kind === 'owncloud' ? sec.cloud : sec.local)[Math.min(i, 1)]"
                   :aria-label="`${sec.one} ${i + 1}`"
                   autocomplete="off"
@@ -554,17 +767,17 @@ const sec = computed(() => folderSections[tab.value] ?? null)
                   :kind="r.kind"
                   :owncloud="sec.which === 'uploads' ? uploadConn : savedConn"
                   :disabled="r.kind === 'owncloud' && !(sec.which === 'uploads' ? uploadConnReady : savedConnReady)"
-                  disabled-reason="Connect your ownCloud under Connections first"
+                  disabled-reason="Connect your ownCloud first (Settings › ownCloud)"
                 />
               </template>
               <button
                 type="button"
                 class="btn btn-sm remove"
                 :disabled="!canRemove(sec.which)"
-                :title="canRemove(sec.which) ? 'Remove this folder (takes effect when you save)' : 'Nothing to remove'"
+                :title="!canRemove(sec.which) ? 'Nothing to remove' : sec.which === 'uploads' ? 'Remove this folder' : 'Remove this folder (takes effect when you save)'"
                 :aria-label="`Remove ${sec.one} ${i + 1}`"
                 @click="removeFolder(sec.which, i)"
-              >×</button>
+              ><Icon name="x" :size="14" /></button>
             </div>
             <p v-if="r.kind === 'smb' && r.smb && (r.smb.lastFile || r.smb.problem)" class="smb-status">
               <span v-if="r.smb.lastFile">Last file: {{ r.smb.lastFile }} ({{ r.smb.lastAt }})</span>
@@ -580,7 +793,7 @@ const sec = computed(() => folderSections[tab.value] ?? null)
             :disabled="form[sec.which].length >= maxFolders || !!saving"
             @click="sec.which === 'uploads' ? openAddUpload() : addFolder(sec.which)"
           >
-            + Add an {{ sec.one }}
+            <Icon name="plus" :size="14" /> Add {{ form[sec.which].length ? 'another' : 'an' }} {{ sec.one }}
           </button>
         </div>
 
@@ -589,19 +802,11 @@ const sec = computed(() => folderSections[tab.value] ?? null)
             Folders on this server must be inside <code>{{ settingsState.localRoot }}</code>.
           </p>
           <p v-if="form[sec.which].some((r) => r.kind === 'owncloud')" class="note">
-            <template v-if="sec.which === 'archives' && !savedConnReady">
-              To use a folder in ownCloud,
-              <RouterLink :to="{ name: 'settings', params: { section: 'connections' } }" replace>connect your ownCloud</RouterLink>
-              first.
-            </template>
-            <template v-else>
-              ownCloud folders are relative to the WebDAV URL under
-              <RouterLink :to="{ name: 'settings', params: { section: 'connections' } }" replace>Connections</RouterLink>,
-              like <code>{{ sec.cloud[0] }}</code> (<code>/</code> is the top of your account).
-            </template>
+            ownCloud folders are relative to the WebDAV URL under
+            <RouterLink :to="{ name: 'settings', params: { section: 'owncloud' } }" replace>ownCloud</RouterLink>,
+            like <code>{{ sec.cloud[0] }}</code> (<code>/</code> is the top of your account).
           </p>
-          <template v-if="sec.which === 'uploads'">
-            <p v-if="form.uploads.some((r) => r.kind === 'smb')" class="note">
+          <p v-if="form.uploads.some((r) => r.kind === 'smb')" class="note">
               An SMB share has its own login, only for this folder: point your scanner at it (scan to SMB /
               network folder, as PDF) or give the login to whoever should send you documents. Each file is
               taken off the share a few seconds after it has been written and is then only kept here.
@@ -610,33 +815,22 @@ const sec = computed(() => folderSections[tab.value] ?? null)
               its login.
             </p>
             <p v-if="form.uploads.length > 1" class="note">
-              With several input folders, each new file is shown under its folder's name, like
+              With several inbox folders, each new file is shown under its folder's name, like
               <code>Hall/scan.pdf</code>.
             </p>
-          </template>
-          <template v-else>
-            <p v-if="form.archives.length > 1" class="note">
-              With several archive folders, each is shown under its name: a suggestion to file into the
-              <em>Finance</em> folder of an archive called <em>Family</em> reads <code>Family/Finance</code>.
-              Documents already filed keep their place when you add or remove folders. Rows left empty
-              are skipped.
-            </p>
-          </template>
         </div>
 
         <p v-if="saveError[sec.which]" class="error-text">{{ saveError[sec.which] }}</p>
         <p v-if="savedTab === sec.which" class="success-text">Saved — changes are applied immediately.</p>
 
-        <div class="panel-actions">
+        <div v-if="dirty.uploads" class="panel-actions">
           <button type="submit" class="btn btn-primary" :disabled="!!saving || !dirty[sec.which]">
             {{ saving === sec.which ? 'Checking and saving…' : 'Save' }}
           </button>
         </div>
       </form>
 
-      <IndexCard v-if="sec.which === 'archives' && settingsState.archives.length" />
-
-      <AddUploadDialog
+      <AddFolderDialog
         v-if="addingUpload"
         :smb-enabled="settingsState.smbEnabled"
         :local-root="settingsState.localRoot"
@@ -653,67 +847,39 @@ const sec = computed(() => folderSections[tab.value] ?? null)
     <!-- Statistics: where processing time goes. -->
     <ProcessingStats v-else-if="tab === 'statistics'" />
 
-    <!-- Server: set by the administrator, the same for everyone. -->
-    <section v-else-if="tab === 'server'" class="card panel">
+    <!-- System: set by the administrator, the same for everyone. -->
+    <section v-else-if="tab === 'system'" class="card panel">
       <div class="panel-head">
         <div>
-          <h2>Models</h2>
-          <p class="intro">These are shared by everyone on this server and set by its administrator.</p>
+          <h2>System</h2>
+          <p class="intro">
+            The engines that read your documents. They are shared by everyone on this server and set up by its
+            administrator.
+          </p>
         </div>
       </div>
-      <dl>
-        <dt>Ollama server</dt>
-        <dd class="mono">{{ settingsState.models.ollamaHost }}</dd>
-        <dt>OCR service</dt>
-        <dd class="mono">{{ settingsState.models.ocrHost }}</dd>
+      <dl class="dl">
+        <dt>Language model server</dt>
+        <dd><span :class="engineText(statusState.engines.ollama).cls">{{ engineText(statusState.engines.ollama).text }}</span> <span class="mono muted">{{ settingsState.models.ollamaHost }}</span></dd>
+        <dt>Text recognition (OCR)</dt>
+        <dd><span :class="engineText(statusState.engines.ocr).cls">{{ engineText(statusState.engines.ocr).text }}</span> <span class="mono muted">{{ settingsState.models.ocrHost }}</span></dd>
         <dt>Suggestion model</dt>
         <dd class="mono">{{ settingsState.models.visionModel }}</dd>
         <dt>Embedding model</dt>
         <dd class="mono">{{ settingsState.models.embedModel }}</dd>
-        <dt>SMB shares</dt>
-        <dd>{{ settingsState.smbEnabled ? 'Available for input folders' : 'Not enabled on this server' }}</dd>
+        <dt>Scanner shares (SMB)</dt>
+        <dd>{{ settingsState.smbEnabled ? 'Available for inbox folders' : 'Not enabled on this server' }}</dd>
       </dl>
     </section>
   </div>
 </template>
 
 <style scoped>
-.welcome {
-  padding: 1.6rem 1.8rem;
-  margin-bottom: 1.5rem;
-}
 
-.welcome h1 {
-  margin-bottom: 0.5rem;
-}
 
-.welcome p {
-  color: var(--text-muted);
-  margin: 0;
-  max-width: 65ch;
-}
 
-h1 {
-  margin-bottom: 1.2rem;
-}
 
-.problem {
-  padding: 0.8rem 1.1rem;
-  margin-bottom: 1rem;
-  color: var(--danger);
-  background: var(--danger-soft);
-  border-color: var(--danger-border);
-  font-size: 0.88rem;
-}
 
-.warning {
-  padding: 0.8rem 1.1rem;
-  margin-bottom: 1rem;
-  color: var(--text);
-  background: var(--warning-soft);
-  border-color: var(--warning);
-  font-size: 0.88rem;
-}
 
 /* --- tabs --- */
 
@@ -786,11 +952,11 @@ h1 {
 /* --- panels --- */
 
 .panel {
-  padding: 1.3rem 1.6rem 1.5rem;
   display: flex;
   flex-direction: column;
   gap: 1.1rem;
 }
+
 
 .panel-head {
   display: flex;
@@ -804,21 +970,7 @@ h1 {
   font-size: 1rem;
 }
 
-.pill {
-  flex: none;
-  padding: 0.2rem 0.6rem;
-  border-radius: 999px;
-  background: var(--surface-muted);
-  color: var(--text-muted);
-  font-size: 0.75rem;
-  font-weight: 600;
-  white-space: nowrap;
-}
 
-.pill.ok {
-  background: var(--success-soft);
-  color: var(--success);
-}
 
 .panel-actions {
   display: flex;
@@ -944,24 +1096,7 @@ h1 {
   gap: 0.7rem;
 }
 
-input[type='text'],
-input[type='password'] {
-  width: 100%;
-  padding: 0.5rem 0.65rem;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.85rem;
-}
 
-input[type='text']:focus,
-input[type='password']:focus {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
 
 .note {
   color: var(--text-faint);
@@ -969,34 +1104,10 @@ input[type='password']:focus {
   margin: 0;
 }
 
-.error-text {
-  color: var(--danger);
-  font-size: 0.85rem;
-  margin: 0;
-}
 
-.success-text {
-  color: var(--success);
-  font-size: 0.85rem;
-  margin: 0;
-}
 
-dl {
-  margin: 0;
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: 0.35rem 1.2rem;
-  font-size: 0.85rem;
-}
 
-dt {
-  color: var(--text-muted);
-}
 
-dd {
-  margin: 0;
-  overflow-wrap: anywhere;
-}
 
 .folder {
   margin-bottom: 0.5rem;
@@ -1024,13 +1135,7 @@ dd {
   color: var(--text-muted);
 }
 
-.muted {
-  color: var(--text-muted);
-}
 
-.mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-}
 
 .selectable {
   user-select: all;
@@ -1070,5 +1175,94 @@ dd {
 
 .copy {
   flex: none;
+}
+
+/* --- archives --- */
+
+.archive-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.archive-item {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  padding: 0.85rem 1rem;
+}
+
+.archive-item + .archive-item {
+  border-top: 1px solid var(--border);
+}
+
+.archive-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.4rem;
+  height: 2.4rem;
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.archive-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.archive-name {
+  font-size: 0.98rem;
+}
+
+.archive-where {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.archive-stats {
+  font-size: 0.78rem;
+  color: var(--text-faint);
+}
+
+.archive-actions {
+  flex: none;
+  display: flex;
+  gap: 0.2rem;
+}
+
+.rename {
+  display: flex;
+  gap: 0.4rem;
+  max-width: 420px;
+}
+
+.archive-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 1.6rem;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius);
+  color: var(--text-muted);
+  font-size: 0.88rem;
+  text-align: center;
+}
+
+.archive-empty .icon {
+  color: var(--text-faint);
+}
+
+.archive-empty strong {
+  color: var(--text);
 }
 </style>

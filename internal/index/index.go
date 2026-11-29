@@ -40,8 +40,13 @@ type Hooks struct {
 	Walked func(paths []string)
 	// Progress reports how many of the files to index are done.
 	Progress func(done, total int)
-	// Started is told each file as its indexing begins.
-	Started func(rel string)
+	// Started is told each file as its indexing begins, with the recorder
+	// that times its steps; rec.Live tells which step is running, and may be
+	// read from another goroutine while the file is indexed.
+	Started func(rel string, rec *timing.Recorder)
+	// Finished is told each file once it is indexed (not when the run ends
+	// on an error half way through it).
+	Finished func(rel string, rec *timing.Recorder)
 	// Wait is called before each file; it may block (e.g. while paused), and
 	// ends the run by returning an error.
 	Wait func(ctx context.Context) error
@@ -115,9 +120,6 @@ func Run(ctx context.Context, db *store.DB, user string, client *ollama.Client, 
 		if h.Progress != nil {
 			h.Progress(i, len(todo))
 		}
-		if h.Started != nil {
-			h.Started(rel)
-		}
 		_, exists := sources[rel]
 
 		dir := stdpath.Dir(rel)
@@ -125,6 +127,9 @@ func Run(ctx context.Context, db *store.DB, user string, client *ollama.Client, 
 
 		entry := store.CatalogEntry{Path: rel, Dir: dir, Filename: filename}
 		rec := timing.New()
+		if h.Started != nil {
+			h.Started(rel, rec)
+		}
 
 		text, extractErr := extractText(ctx, archive, rel, ocrClient, maxPages, dpi, rec)
 		if extractErr != nil || strings.TrimSpace(text) == "" {
@@ -133,8 +138,11 @@ func Run(ctx context.Context, db *store.DB, user string, client *ollama.Client, 
 					return res, err
 				}
 				log.Printf("index: extract text for %s: %v (falling back to path embedding)", rel, extractErr)
+				rec.SetNote(fmt.Sprintf("Couldn't read its text (%v), so it is indexed by its folder and name only.", extractErr))
+			} else {
+				rec.SetNote("It has no readable text, so it is indexed by its folder and name only.")
 			}
-			start := time.Now()
+			start := rec.Begin(timing.Embed)
 			embedding, err := client.Embed(ctx, embedModel, structuralText(dir, filename))
 			rec.Since(timing.Embed, start)
 			if err != nil {
@@ -143,7 +151,7 @@ func Run(ctx context.Context, db *store.DB, user string, client *ollama.Client, 
 			entry.Embedding = vec.Encode(embedding)
 			entry.EmbeddingSource = "path"
 		} else {
-			start := time.Now()
+			start := rec.Begin(timing.Embed)
 			embedding, err := client.Embed(ctx, embedModel, text)
 			rec.Since(timing.Embed, start)
 			if err != nil {
@@ -154,13 +162,17 @@ func Run(ctx context.Context, db *store.DB, user string, client *ollama.Client, 
 			entry.EmbeddingSource = "content"
 		}
 
-		start := time.Now()
+		start := rec.Begin(timing.Save)
 		if err := db.InsertCatalogEntry(user, entry); err != nil {
 			return res, fmt.Errorf("insert catalog entry %s: %w", rel, err)
 		}
 		rec.Since(timing.Save, start)
+		rec.End()
 		if err := db.RecordProcessing(user, store.StatsIndex, rel, rec); err != nil {
 			log.Printf("index: record statistics for %s: %v", rel, err)
+		}
+		if h.Finished != nil {
+			h.Finished(rel, rec)
 		}
 		res.Indexed++
 		if !exists {
@@ -274,7 +286,7 @@ func breadthFirst(files []scannedFile, covered map[string]int) []scannedFile {
 // extractText reads a file's text, downloading it first if the archive is
 // not a folder on this machine; rec is told how long each step took.
 func extractText(ctx context.Context, archive storage.FS, rel string, ocrClient *ocr.Client, maxPages int, dpi float64, rec *timing.Recorder) (string, error) {
-	start := time.Now()
+	start := rec.Begin(timing.Fetch)
 	local, cleanup, err := storage.Fetch(ctx, archive, rel)
 	rec.Since(timing.Fetch, start)
 	if err != nil {

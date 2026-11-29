@@ -1284,3 +1284,14 @@ func TestIndexPauseIsRememberedAndReplacedByAStop(t *testing.T) {
 		t.Errorf("after clearing: %+v", st)
 	}
 }
+
+func TestPendingCountsEmpty(t *testing.T) {
+	db := openTestDB(t)
+	counts, err := db.PendingCounts("nobody")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(counts) != 0 {
+		t.Fatalf("want no counts, got %v", counts)
+	}
+}

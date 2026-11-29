@@ -3,18 +3,21 @@ import { computed, nextTick, onMounted, ref } from 'vue'
 import FolderBrowser from './FolderBrowser.vue'
 import { browse } from '../api.js'
 
-// Guides adding an upload folder: first where it is (a folder on the server,
-// a folder in ownCloud, or a new SMB share), then that kind's own step. An
-// ownCloud folder needs a connection first; one entered here is handed back
-// with "connect" so the page saves it with the folder.
+// Guides adding an inbox folder or an archive: first where it is (on the
+// server, in ownCloud, or — inbox folders only — a new SMB share), then that
+// kind's own step, then its name. An ownCloud folder needs a connection
+// first; one entered here is handed back with "connect" so the page saves it
+// with the folder.
 const props = defineProps({
+  // 'inbox': where new documents arrive; 'archive': where they are filed.
+  role: { type: String, default: 'inbox' },
   smbEnabled: { type: Boolean, default: false },
   localRoot: { type: String, default: '' },
   // The ownCloud connection in the form and whether it can be used as is.
   connection: { type: Object, required: true },
   connectionReady: { type: Boolean, default: false },
   passwordSet: { type: Boolean, default: false },
-  // "kind:path" of the upload folders already listed.
+  // "kind:path" of the folders of this role already listed.
   taken: { type: Array, default: () => [] },
 })
 const emit = defineEmits(['add', 'connect', 'close'])
@@ -29,14 +32,32 @@ const connecting = ref(false)
 const connectError = ref('')
 const dialog = ref(null)
 
+const isArchive = computed(() => props.role === 'archive')
+
 const kinds = computed(() => {
+  if (isArchive.value) {
+    return [
+      {
+        value: 'local',
+        title: 'Archive on this server',
+        text: 'Your filed documents are in a folder on the Docifier server (or a drive mounted there).',
+      },
+      {
+        value: 'owncloud',
+        title: 'Archive in ownCloud',
+        text: props.connectionReady
+          ? 'Your filed documents are in a folder of your ownCloud.'
+          : 'Your filed documents are in a folder of your ownCloud. You connect your ownCloud account first.',
+      },
+    ]
+  }
   const list = [
     {
       value: 'local',
       title: 'Folder on this server',
       text: props.localRoot
-        ? 'Pick or create a folder in your own folder on the docifier server.'
-        : 'Pick or create a folder on the docifier server.',
+        ? 'Pick or create a folder in your own folder on the Docifier server.'
+        : 'Pick or create a folder on the Docifier server.',
     },
     {
       value: 'owncloud',
@@ -123,18 +144,24 @@ onMounted(async () => {
       >
         <div class="modal-header">
           <strong id="add-upload-title">
-            <template v-if="step === 'choose'">Add an input folder</template>
-            <template v-else-if="step === 'local'">Folder on this server</template>
+            <template v-if="step === 'choose'">{{ isArchive ? 'Add an archive' : 'Add an inbox folder' }}</template>
+            <template v-else-if="step === 'local'">{{ isArchive ? 'Archive on this server' : 'Folder on this server' }}</template>
             <template v-else-if="step === 'connect'">Connect your ownCloud</template>
-            <template v-else-if="step === 'owncloud'">Folder in ownCloud</template>
+            <template v-else-if="step === 'owncloud'">{{ isArchive ? 'Archive in ownCloud' : 'Folder in ownCloud' }}</template>
             <template v-else>New network share</template>
           </strong>
-          <button type="button" class="btn btn-sm" @click="emit('close')">Close</button>
+          <button type="button" class="btn btn-sm" @click="emit('close')">Cancel</button>
         </div>
 
         <!-- Where the new folder is. -->
         <template v-if="step === 'choose'">
-          <p class="hint">Where should docifier watch for new documents?</p>
+          <p class="hint">
+            <template v-if="isArchive">
+              An archive is a folder with documents you have already filed, sorted into subfolders — for example
+              a family and a work archive. Where is this one?
+            </template>
+            <template v-else>Where should Docifier watch for new documents?</template>
+          </p>
           <div class="choices">
             <button v-for="k in kinds" :key="k.value" type="button" class="choice" @click="pick(k.value)">
               <strong>{{ k.title }}</strong>
@@ -146,10 +173,11 @@ onMounted(async () => {
         <!-- A folder on the server. -->
         <template v-else-if="step === 'local'">
           <p class="hint">
-            Open the folder new documents should go to, or create one with <em>New folder</em>.
+            <template v-if="isArchive">Open the top folder of this archive — the one that holds its subfolders.</template>
+            <template v-else>Open the folder new documents should go to, or create one with <em>New folder</em>.</template>
             <template v-if="localRoot">
               Folders on this server must be inside your folder <code>{{ localRoot }}</code>; with the
-              Docker setup that is <code>data/&lt;your username&gt;</code> in docifier's storage folder.
+              Docker setup that is <code>data/&lt;your username&gt;</code> in Docifier's storage folder.
             </template>
           </p>
           <FolderBrowser kind="local" :start="localRoot" @update:path="path = $event" />
@@ -158,7 +186,7 @@ onMounted(async () => {
         <!-- The ownCloud connection, if it isn't set up yet. -->
         <form v-else-if="step === 'connect'" class="connect" @submit.prevent="connect">
           <p class="hint">
-            docifier reaches your ownCloud over WebDAV. The WebDAV URL is typically
+            Docifier reaches your ownCloud over WebDAV. The WebDAV URL is typically
             <code>https://&lt;domain&gt;/remote.php/webdav</code>, where &lt;domain&gt; is the address
             you open ownCloud at; in ownCloud's web interface, Files → Settings shows it. Create an app password under Settings → Security → App passwords, so
             you don't hand over your real password. It is stored encrypted.
@@ -186,7 +214,8 @@ onMounted(async () => {
         <!-- A folder in ownCloud. -->
         <template v-else-if="step === 'owncloud'">
           <p class="hint">
-            Open the folder new documents should go to, or create one with <em>New folder</em>.
+            <template v-if="isArchive">Open the top folder of this archive — the one that holds its subfolders.</template>
+            <template v-else>Open the folder new documents should go to, or create one with <em>New folder</em>.</template>
             Connected as <strong>{{ connection.username }}</strong>
             (<button type="button" class="link" @click="changeConnection">change</button>).
           </p>
@@ -196,14 +225,14 @@ onMounted(async () => {
         <!-- A new SMB share. -->
         <template v-else>
           <p class="hint">
-            docifier creates a network share (SMB) with its own login, only for this folder. Give its
+            Docifier creates a network share (SMB) with its own login, only for this folder. Give its
             address and login to whatever or whoever should send you documents: your scanner
             (<em>scan to network folder</em>, as PDF), a colleague, or your own computer. Everything
-            dropped there lands in your review queue.
+            dropped there lands in your Inbox.
           </p>
           <p class="hint">
             Each file is taken off the share a few seconds after it has been written and is then
-            only kept in docifier. Until then, anyone with the login can see, open or delete it, so
+            only kept in Docifier. Until then, anyone with the login can see, open or delete it, so
             give each sender (or scanner) a share of its own if they shouldn't see each other's
             documents.
           </p>
@@ -211,7 +240,7 @@ onMounted(async () => {
 
         <!-- The name, for every kind of folder. -->
         <label v-if="step === 'local' || step === 'owncloud' || step === 'smb'" class="name">
-          {{ step === 'smb' ? 'Name of the share' : 'Name (optional)' }}
+          {{ step === 'smb' ? 'Name of the share' : isArchive ? 'Name of the archive' : 'Name (optional)' }}
           <input
             v-model="name"
             type="text"
@@ -222,11 +251,12 @@ onMounted(async () => {
           />
           <span class="note">
             <template v-if="step === 'smb'">The share and its login are named after it.</template>
-            <template v-else>With several input folders, each is shown under its name.</template>
+            <template v-else-if="isArchive">How this archive is called everywhere in Docifier, for example “Family” or “Work”. You can rename it later.</template>
+            <template v-else>With several inbox folders, each is shown under its name.</template>
           </span>
         </label>
 
-        <p v-if="alreadyListed" class="error-text">This folder is already an input folder.</p>
+        <p v-if="alreadyListed" class="error-text">This folder is already one of your {{ isArchive ? 'archives' : 'inbox folders' }}.</p>
         <p v-if="step === 'smb'" class="note">
           Creating the share saves your settings; its login is shown once afterwards.
         </p>
@@ -238,7 +268,7 @@ onMounted(async () => {
           </button>
           <button v-else-if="step === 'smb'" type="button" class="btn btn-primary" @click="add">Create share</button>
           <button v-else type="button" class="btn btn-primary" :disabled="path === null || alreadyListed" @click="add">
-            Use this folder
+            {{ isArchive ? 'Add archive' : 'Use this folder' }}
           </button>
         </div>
       </div>
@@ -250,7 +280,7 @@ onMounted(async () => {
 .overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.35);
+  background: rgba(10, 12, 16, 0.5);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -276,6 +306,7 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  padding: 0 0 0.7rem;
 }
 
 .hint {

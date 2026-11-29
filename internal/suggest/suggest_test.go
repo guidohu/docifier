@@ -359,7 +359,7 @@ func TestSuggestGivesTheModelSummaryFolderAndSimilarPaths(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Umzug bestätigt.",
-		"Most probable folder: _Family",
+		"Target folder: _Family",
 		"- _Family/20250325_Umzugsservice.pdf (similarity 1.00)",
 		"- _Guido/20240101_Versicherung.pdf",
 	} {
@@ -486,6 +486,9 @@ func TestAnalyzeAndSuggestKeepTheExactPromptSent(t *testing.T) {
 	if res.Prompt.Text != sent || res.Prompt.Model != "vision-1" || res.Prompt.Name == "" {
 		t.Errorf("analysis prompt %+v does not match what was sent:\n%s", res.Prompt, sent)
 	}
+	if res.Prompt.Response != `{"dates":[],"summary":"s"}` || res.Prompt.Error != "" || res.Prompt.Options["format"] != "json" {
+		t.Errorf("analysis exchange: response %q, error %q, options %v", res.Prompt.Response, res.Prompt.Error, res.Prompt.Options)
+	}
 
 	client = fakeModel(t, `{"name":"X","rationale":"r"}`, &sent)
 	neighbors := []store.CatalogEntry{dirEntry("post", "20250325_A.pdf", []float32{1, 0})}
@@ -496,21 +499,37 @@ func TestAnalyzeAndSuggestKeepTheExactPromptSent(t *testing.T) {
 	if sg.Prompt.Text != sent || sg.Prompt.Model != "vision-1" || sg.Prompt.Name != "Filename" {
 		t.Errorf("suggestion prompt %+v does not match what was sent:\n%s", sg.Prompt, sent)
 	}
+	if sg.Prompt.Response != `{"name":"X","rationale":"r"}` {
+		t.Errorf("suggestion response = %q", sg.Prompt.Response)
+	}
 
 	client = fakeModel(t, `{"suggested_dir":"Inbox","suggested_filename":"a.pdf"}`, &sent)
 	sg, err = Suggest(context.Background(), client, "vision-1", &extract.Document{Summary: "s"}, []float32{1, 0}, nil, nil, 3, 3, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sg.Prompt.Text != sent || sg.Prompt.Text == "" {
+	if sg.Prompt.Text != sent || sg.Prompt.Text == "" || sg.Prompt.Response == "" {
 		t.Errorf("fallback prompt %+v does not match what was sent", sg.Prompt)
+	}
+}
+
+// A response that isn't the JSON asked for is exactly what one wants to see
+// when improving a prompt, so it is kept along with what was wrong with it.
+func TestAnalyzeKeepsAnUnusableResponse(t *testing.T) {
+	client := fakeModel(t, `Sure! Here are the dates: none.`, nil)
+	res, err := Analyze(context.Background(), client, "m", "Bern, 25. März 2025", 2000, nil)
+	if err == nil {
+		t.Fatal("expected an error for a response that isn't JSON")
+	}
+	if res.Prompt.Response != `Sure! Here are the dates: none.` || res.Prompt.Error == "" || res.Prompt.Text == "" {
+		t.Errorf("prompt = %+v", res.Prompt)
 	}
 }
 
 func TestAnalyzeKeepsThePromptEvenWhenTheModelFails(t *testing.T) {
 	down := ollama.New("http://127.0.0.1:1")
 	res, err := Analyze(context.Background(), down, "m", "Bern, 25. März 2025", 2000, nil)
-	if err == nil || res.Prompt.Text == "" {
+	if err == nil || res.Prompt.Text == "" || res.Prompt.Error == "" {
 		t.Errorf("expected an error and the prompt, got (%+v, %v)", res.Prompt, err)
 	}
 }

@@ -43,6 +43,27 @@ type recognizeBatchResponse struct {
 // errNoBatchEndpoint means the sidecar predates /ocr/batch.
 var errNoBatchEndpoint = errors.New("ocr service has no batch endpoint")
 
+// Health checks that the sidecar is up and answering (GET /health). It is
+// quick by design: the UI shows the result as the OCR engine's status.
+func (c *Client) Health(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/health", nil)
+	if err != nil {
+		return fmt.Errorf("build request: %w", err)
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("OCR service not reachable at %s", c.BaseURL)
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("OCR service answered %s", resp.Status)
+	}
+	return nil
+}
+
 // Recognize sends one page image (PNG) to the OCR sidecar and returns its
 // recognized plain text.
 func (c *Client) Recognize(ctx context.Context, png []byte) (string, error) {

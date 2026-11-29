@@ -26,6 +26,7 @@ import (
 	"docifier/internal/storage"
 	"docifier/internal/store"
 	"docifier/internal/suggest"
+	"docifier/internal/timing"
 	"docifier/internal/vec"
 	"docifier/internal/webui"
 )
@@ -36,6 +37,8 @@ type Server struct {
 	// SMBAddress is the server name or IP scanners reach the SMB service at;
 	// empty means the host name the browser used.
 	SMBAddress string
+
+	system systemCache
 }
 
 func (s *Server) Handler() http.Handler {
@@ -64,6 +67,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/settings", s.handleAPIGetSettings)
 	mux.HandleFunc("PUT /api/settings", s.handleAPIPutSettings)
 	mux.HandleFunc("GET /api/ollama/tags", s.handleAPIOllamaTags)
+	mux.HandleFunc("GET /api/system", s.handleAPISystem)
 	mux.HandleFunc("POST /api/browse", s.handleAPIBrowse)
 	mux.HandleFunc("POST /api/browse/mkdir", s.handleAPIMakeFolder)
 	mux.HandleFunc("POST /api/smb/{account}/password", s.handleAPISMBPassword)
@@ -132,7 +136,7 @@ func toPendingDTO(p store.PendingItem) pendingDTO {
 		}
 	}
 	if !p.CreatedAt.IsZero() {
-		dto.CreatedAt = p.CreatedAt.Format("2006-01-02 15:04:05")
+		dto.CreatedAt = p.CreatedAt.Format(time.RFC3339)
 	}
 	return dto
 }
@@ -245,7 +249,7 @@ func (s *Server) handleAPIAccept(w http.ResponseWriter, r *http.Request) {
 
 	upload, archive := u.Upload(), u.Archive()
 	if upload == nil || archive == nil {
-		writeJSONError(w, http.StatusConflict, "the input or archive folder is not available — check it in Settings")
+		writeJSONError(w, http.StatusConflict, "the inbox folder or the archive is not available — check it in Settings")
 		return
 	}
 
@@ -365,7 +369,7 @@ func (s *Server) handleAPIUndo(w http.ResponseWriter, r *http.Request) {
 
 	upload, archive := u.Upload(), u.Archive()
 	if upload == nil || archive == nil {
-		writeJSONError(w, http.StatusConflict, "the input or archive folder is not available — check it in Settings")
+		writeJSONError(w, http.StatusConflict, "the inbox folder or the archive is not available — check it in Settings")
 		return
 	}
 
@@ -378,16 +382,16 @@ func (s *Server) handleAPIUndo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ok, err := storage.Exists(ctx, upload, item.SourcePath); err != nil {
-		writeJSONError(w, http.StatusBadGateway, "check the input folder: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, "check the inbox folder: "+err.Error())
 		return
 	} else if ok {
-		writeJSONError(w, http.StatusConflict, fmt.Sprintf("a file named %s is already in your input folder", item.SourcePath))
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf("a file named %s is already in your inbox folder", item.SourcePath))
 		return
 	}
 
 	if dir := stdpath.Dir(item.SourcePath); dir != "." {
 		if err := upload.MkdirAll(ctx, dir); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "create folder in the input folder: "+err.Error())
+			writeJSONError(w, http.StatusInternalServerError, "create folder in the inbox folder: "+err.Error())
 			return
 		}
 	}
@@ -494,7 +498,7 @@ func (s *Server) handleAPIRetry(w http.ResponseWriter, r *http.Request) {
 
 	upload := u.Upload()
 	if upload == nil {
-		writeJSONError(w, http.StatusConflict, "the input folder is not available — check it in Settings")
+		writeJSONError(w, http.StatusConflict, "the inbox folder is not available — check it in Settings")
 		return
 	}
 	if ok, err := storage.Exists(r.Context(), upload, item.SourcePath); err != nil || !ok {
@@ -539,7 +543,7 @@ func (s *Server) handleAPIReprocessAll(w http.ResponseWriter, r *http.Request) {
 	db := s.App.DB
 	upload := u.Upload()
 	if upload == nil {
-		writeJSONError(w, http.StatusConflict, "the input folder is not available — check it in Settings")
+		writeJSONError(w, http.StatusConflict, "the inbox folder is not available — check it in Settings")
 		return
 	}
 
@@ -599,6 +603,9 @@ type archiveStatusDTO struct {
 	HasRunOnce  bool   `json:"hasRunOnce"`
 	StartedAt   string `json:"startedAt,omitempty"`
 	FinishedAt  string `json:"finishedAt,omitempty"`
+	// File is the document being indexed and the steps it has been through
+	// so far (between two documents, e.g. while paused, the one just done).
+	File *indexFileDTO `json:"file,omitempty"`
 
 	// What the archive holds, as of the last time it was listed (by a scan or
 	// a run); Scanned is false until then.
@@ -610,6 +617,12 @@ type archiveStatusDTO struct {
 	Indexed    int    `json:"indexed"`    // of those, in the index
 	NotIndexed int    `json:"notIndexed"` // of those, not in the index yet
 	NameOnly   int    `json:"nameOnly"`   // indexed by name only, as no text could be read
+}
+
+// indexFileDTO is where the indexing of one document is at.
+type indexFileDTO struct {
+	Path string `json:"path"`
+	timing.Live
 }
 
 func (s *Server) archiveStatus(user string, u *app.UserState) (archiveStatusDTO, error) {
@@ -638,6 +651,9 @@ func (s *Server) archiveStatus(user string, u *app.UserState) (archiveStatusDTO,
 		LastAdded: st.LastAdded, LastDone: st.LastDone, LastErr: st.LastErr, LastStopped: st.LastStop, HasRunOnce: st.HasRunOnce,
 		Scanned: cov.Scanned, Scanning: st.Scanning, ScanErr: st.ScanErr,
 		Files: cov.Total, Indexed: cov.Indexed, NotIndexed: cov.Total - cov.Indexed, NameOnly: cov.NameOnly,
+	}
+	if st.File != nil && st.Running {
+		dto.File = &indexFileDTO{Path: st.File.Path, Live: st.File.Live}
 	}
 	if stop.Stopped && !st.Running {
 		dto.Stopped, dto.StoppedFull = true, stop.Full
@@ -892,7 +908,7 @@ func (s *Server) handleAPIArchiveBrowse(w http.ResponseWriter, r *http.Request) 
 	user, u := s.userOf(r)
 	archive := u.Archive()
 	if archive == nil {
-		writeJSONError(w, http.StatusBadRequest, "archive folder is not configured")
+		writeJSONError(w, http.StatusBadRequest, "no archive is set up")
 		return
 	}
 
@@ -1034,7 +1050,7 @@ func (s *Server) handleAPIArchiveFile(w http.ResponseWriter, r *http.Request) {
 	_, u := s.userOf(r)
 	archive := u.Archive()
 	if archive == nil {
-		writeJSONError(w, http.StatusBadRequest, "archive folder is not configured")
+		writeJSONError(w, http.StatusBadRequest, "no archive is set up")
 		return
 	}
 

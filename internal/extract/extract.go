@@ -14,7 +14,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	"docifier/internal/ocr"
 	"docifier/internal/pdfdoc"
@@ -58,7 +57,7 @@ const minEmbeddedTextLen = 20
 // the rendered page images themselves. rec, if not nil, is told how long
 // rendering and OCR took and how many pages were read.
 func ExtractText(ctx context.Context, ocrClient *ocr.Client, path string, maxPages int, dpi float64, rec *timing.Recorder) (string, [][]byte, error) {
-	start := time.Now()
+	start := rec.Begin(timing.Render)
 	pages, err := pdfdoc.Extract(path, dpi, maxPages)
 	rec.Since(timing.Render, start)
 	if err != nil {
@@ -82,11 +81,9 @@ func ExtractText(ctx context.Context, ocrClient *ocr.Client, path string, maxPag
 			ocrPNGs = append(ocrPNGs, p.PNG)
 		}
 	}
-	if rec != nil {
-		rec.Pages, rec.OCRPages = len(pages), len(ocrPNGs)
-	}
+	rec.SetPages(len(pages), len(ocrPNGs))
 	if len(ocrPNGs) > 0 {
-		start := time.Now()
+		start := rec.Begin(timing.OCR)
 		ocrTexts, err := ocrClient.RecognizeBatch(ctx, ocrPNGs)
 		rec.Since(timing.OCR, start)
 		if err != nil {
