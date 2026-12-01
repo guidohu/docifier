@@ -13,6 +13,7 @@ package extract
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"docifier/internal/ocr"
@@ -57,14 +58,31 @@ const minEmbeddedTextLen = 20
 // the rendered page images themselves. rec, if not nil, is told how long
 // rendering and OCR took and how many pages were read.
 func ExtractText(ctx context.Context, ocrClient *ocr.Client, path string, maxPages int, dpi float64, rec *timing.Recorder) (string, [][]byte, error) {
+	r, err := Read(ctx, ocrClient, path, maxPages, dpi, false, rec)
+	return r.Text, r.Images, err
+}
+
+// Result is what Read got out of a document.
+type Result struct {
+	Text   string
+	Images [][]byte // the rendered pages, PNG
+	// Layout is, for each page that went through OCR, the lines it read
+	// and where they are: what SearchablePDF makes a text layer from. Only
+	// filled when Read is asked for it.
+	Layout []ocr.LayerPage
+}
+
+// Read is ExtractText, and with layout set it also keeps where on each
+// OCR'd page the text was read (Result.Layout).
+func Read(ctx context.Context, ocrClient *ocr.Client, path string, maxPages int, dpi float64, layout bool, rec *timing.Recorder) (Result, error) {
 	start := rec.Begin(timing.Render)
 	pages, err := pdfdoc.Extract(path, dpi, maxPages)
 	rec.Since(timing.Render, start)
 	if err != nil {
-		return "", nil, fmt.Errorf("render pdf: %w", err)
+		return Result{}, fmt.Errorf("render pdf: %w", err)
 	}
 	if len(pages) == 0 {
-		return "", nil, fmt.Errorf("pdf has no pages")
+		return Result{}, fmt.Errorf("pdf has no pages")
 	}
 
 	texts := make([]string, len(pages))
@@ -76,18 +94,29 @@ func ExtractText(ctx context.Context, ocrClient *ocr.Client, path string, maxPag
 	for i, p := range pages {
 		images = append(images, p.PNG)
 		texts[i] = strings.TrimSpace(p.Text)
-		if len(texts[i]) < minEmbeddedTextLen {
+		if needsOCR(texts[i]) {
 			ocrIdx = append(ocrIdx, i)
 			ocrPNGs = append(ocrPNGs, p.PNG)
 		}
 	}
 	rec.SetPages(len(pages), len(ocrPNGs))
+	var res Result
 	if len(ocrPNGs) > 0 {
 		start := rec.Begin(timing.OCR)
-		ocrTexts, err := ocrClient.RecognizeBatch(ctx, ocrPNGs)
+		var ocrTexts []string
+		if layout {
+			var read []ocr.Page
+			read, err = ocrClient.RecognizeLayout(ctx, ocrPNGs)
+			for j, p := range read {
+				ocrTexts = append(ocrTexts, p.Text)
+				res.Layout = append(res.Layout, ocr.LayerPage{Index: pages[ocrIdx[j]].Number, Page: p})
+			}
+		} else {
+			ocrTexts, err = ocrClient.RecognizeBatch(ctx, ocrPNGs)
+		}
 		rec.Since(timing.OCR, start)
 		if err != nil {
-			return "", nil, fmt.Errorf("ocr %s: %w", pageList(pages, ocrIdx), err)
+			return Result{}, fmt.Errorf("ocr %s: %w", pageList(pages, ocrIdx), err)
 		}
 		for j, i := range ocrIdx {
 			texts[i] = strings.TrimSpace(ocrTexts[j])
@@ -102,20 +131,103 @@ func ExtractText(ctx context.Context, ocrClient *ocr.Client, path string, maxPag
 		}
 	}
 
-	return strings.TrimSpace(fullText.String()), images, nil
+	res.Text = strings.TrimSpace(fullText.String())
+	res.Images = images
+	return res, nil
+}
+
+// needsOCR reports whether a page's embedded text (trimmed) is too little
+// to trust, so the page is read by OCR instead.
+func needsOCR(embedded string) bool {
+	return len(embedded) < minEmbeddedTextLen
+}
+
+// searchableChunk is how many pages past those Read already read are
+// rendered and sent to OCR at a time by SearchablePDF: enough for the OCR
+// engine to batch them, few enough to keep the page images in memory small
+// for a long document.
+const searchableChunk = 8
+
+// SearchablePDF returns the PDF at path with an invisible text layer on
+// each page that has no text of its own, so it can be searched and its
+// text copied, or nil when there is nothing to add (every page has text
+// already, or OCR found none). known is Result.Layout of a Read of the
+// same file with this maxPages and dpi; those pages aren't read again, the
+// rest of the document is. rec, if not nil, is told how long it took.
+func SearchablePDF(ctx context.Context, ocrClient *ocr.Client, path string, maxPages int, dpi float64, known []ocr.LayerPage, rec *timing.Recorder) ([]byte, error) {
+	start := rec.Begin(timing.TextLayer)
+	defer rec.Since(timing.TextLayer, start)
+
+	layout := append([]ocr.LayerPage(nil), known...)
+	if maxPages > 0 {
+		// Only pages without text of their own are rendered and read.
+		texts, err := pdfdoc.Texts(path, maxPages)
+		if err != nil {
+			return nil, err
+		}
+		var todo []int
+		for i, text := range texts {
+			if needsOCR(strings.TrimSpace(text)) {
+				todo = append(todo, maxPages+i)
+			}
+		}
+		for len(todo) > 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			chunk := todo[:min(searchableChunk, len(todo))]
+			todo = todo[len(chunk):]
+			pngs, err := pdfdoc.Render(path, dpi, chunk)
+			if err != nil {
+				return nil, fmt.Errorf("render pdf: %w", err)
+			}
+			read, err := ocrClient.RecognizeLayout(ctx, pngs)
+			if err != nil {
+				return nil, fmt.Errorf("ocr %s: %w", pageNumbers(chunk), err)
+			}
+			for j, p := range read {
+				layout = append(layout, ocr.LayerPage{Index: chunk[j], Page: p})
+			}
+		}
+	}
+
+	var withText []ocr.LayerPage
+	for _, p := range layout {
+		if len(p.Lines) > 0 {
+			withText = append(withText, p)
+		}
+	}
+	if len(withText) == 0 {
+		return nil, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return ocrClient.AddTextLayer(ctx, data, withText)
 }
 
 // pageList names the pages at idx for an error message: "page 2" or
 // "pages 1, 3".
 func pageList(pages []pdfdoc.Page, idx []int) string {
-	nums := make([]string, len(idx))
+	nums := make([]int, len(idx))
 	for j, i := range idx {
-		nums[j] = fmt.Sprint(pages[i].Number)
+		nums[j] = pages[i].Number
 	}
-	if len(nums) == 1 {
-		return "page " + nums[0]
+	return pageNumbers(nums)
+}
+
+// pageNumbers names pages by number for an error message: "page 2" or
+// "pages 1, 3".
+func pageNumbers(nums []int) string {
+	s := make([]string, len(nums))
+	for j, n := range nums {
+		s[j] = fmt.Sprint(n)
 	}
-	return "pages " + strings.Join(nums, ", ")
+	if len(s) == 1 {
+		return "page " + s[0]
+	}
+	return "pages " + strings.Join(s, ", ")
 }
 
 // Preview returns a short, cheap stand-in for a document summary: just the

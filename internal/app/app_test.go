@@ -1391,7 +1391,7 @@ func TestAStoppedIndexingStaysStoppedAcrossRestarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := t.TempDir()
-	for _, n := range []string{"a.txt", "b.txt"} {
+	for _, n := range []string{"a.pdf", "b.pdf"} {
 		os.WriteFile(filepath.Join(archive, n), []byte(n), 0o644)
 	}
 	if _, err := a.UpdateSettings(ctx, alice, localSettings(t.TempDir(), archive)); err != nil {
@@ -1462,7 +1462,7 @@ func TestAPausedIndexingStaysPausedAcrossRestarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := t.TempDir()
-	for _, n := range []string{"a.txt", "b.txt", "c.txt"} {
+	for _, n := range []string{"a.pdf", "b.pdf", "c.pdf"} {
 		os.WriteFile(filepath.Join(archive, n), []byte(n), 0o644)
 	}
 	if _, err := a.UpdateSettings(ctx, alice, localSettings(t.TempDir(), archive)); err != nil {

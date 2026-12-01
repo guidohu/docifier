@@ -41,7 +41,7 @@ RUN pip install --no-cache-dir torch --index-url "$TORCH_INDEX_URL"
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py .
+COPY app.py textlayer.py ./
 
 EXPOSE 8000
 

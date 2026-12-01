@@ -5,6 +5,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -61,6 +62,36 @@ type FS interface {
 	// Rename moves a file within the tree; it fails with ErrExist rather
 	// than overwrite. The target's parent folder must exist.
 	Rename(ctx context.Context, from, to string) error
+	// Replace swaps an existing file's contents for r's in one step:
+	// readers see the old file or the new one, never a half-written one.
+	// The new contents are written next to the file under a hidden name
+	// (which the watcher ignores) and then moved over it.
+	Replace(ctx context.Context, rel string, r io.Reader) error
+}
+
+// ErrChanged means a file was not replaced because it changed since it was
+// read.
+var ErrChanged = errors.New("the file changed in the meantime")
+
+// ReplaceIfUnchanged replaces the file at rel with data (see FS.Replace),
+// unless its size or modification time differ from was, as Stat reported
+// them before it was read: then it was changed (or swapped for another file
+// of the same name) since, and is left alone with ErrChanged.
+func ReplaceIfUnchanged(ctx context.Context, f FS, rel string, was Entry, data []byte) error {
+	now, err := f.Stat(ctx, rel)
+	if err != nil {
+		return err
+	}
+	if now.IsDir || now.Size != was.Size || !now.ModTime.Equal(was.ModTime) {
+		return ErrChanged
+	}
+	return f.Replace(ctx, rel, bytes.NewReader(data))
+}
+
+// replaceTempName is the hidden name a file's new contents are written to
+// before they are moved over it.
+func replaceTempName(name string) string {
+	return fmt.Sprintf(".%s.docifier-%d.tmp", name, time.Now().UnixNano())
 }
 
 // Clean validates and normalizes a relative path: no absolute paths, no
@@ -99,6 +130,15 @@ func Join(dir, name string) string {
 
 // IsHidden reports whether a file name is a dotfile (skipped everywhere).
 func IsHidden(name string) bool { return strings.HasPrefix(name, ".") }
+
+// IsPDF reports whether a file is one docifier can process: a PDF that is not
+// hidden (a dotfile is often an incomplete transfer). Only these are taken
+// from the inbox and indexed from the archive; videos, spreadsheets and the
+// like are left alone. name may be a bare name or a path.
+func IsPDF(name string) bool {
+	base := path.Base(name)
+	return !IsHidden(base) && strings.EqualFold(path.Ext(base), ".pdf")
+}
 
 // Exists reports whether rel exists.
 func Exists(ctx context.Context, f FS, rel string) (bool, error) {

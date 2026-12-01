@@ -209,6 +209,46 @@ func testFS(t *testing.T, newFS func(t *testing.T) (FS, string)) {
 		}
 	})
 
+	t.Run("replace swaps the contents and leaves no temporary file", func(t *testing.T) {
+		f, dir := newFS(t)
+		f.MkdirAll(ctx, "in")
+		f.Write(ctx, "in/scan.pdf", strings.NewReader("old"))
+		if err := f.Replace(ctx, "in/scan.pdf", strings.NewReader("new and longer")); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, "in", "scan.pdf")); err != nil || string(b) != "new and longer" {
+			t.Errorf("after replace: %q, %v", b, err)
+		}
+		if list, _ := f.List(ctx, "in"); len(list) != 1 {
+			t.Errorf("only the file should be left, got %+v", list)
+		}
+		if err := f.Replace(ctx, "in/missing.pdf", strings.NewReader("x")); !errors.Is(err, ErrNotExist) {
+			t.Errorf("replacing a missing file: %v, want ErrNotExist", err)
+		}
+		if _, err := f.Stat(ctx, "in/missing.pdf"); !errors.Is(err, ErrNotExist) {
+			t.Errorf("replacing a missing file must not create it: %v", err)
+		}
+	})
+
+	t.Run("replace if unchanged", func(t *testing.T) {
+		f, dir := newFS(t)
+		f.Write(ctx, "scan.pdf", strings.NewReader("scan"))
+		was, err := f.Stat(ctx, "scan.pdf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ReplaceIfUnchanged(ctx, f, "scan.pdf", was, []byte("searchable")); err != nil {
+			t.Fatal(err)
+		}
+		// was no longer matches: the file is now another size.
+		if err := ReplaceIfUnchanged(ctx, f, "scan.pdf", was, []byte("again")); !errors.Is(err, ErrChanged) {
+			t.Errorf("changed file: %v, want ErrChanged", err)
+		}
+		if b, _ := os.ReadFile(filepath.Join(dir, "scan.pdf")); string(b) != "searchable" {
+			t.Errorf("a changed file must be left alone, got %q", b)
+		}
+	})
+
 	t.Run("serve supports ranges and downloads", func(t *testing.T) {
 		f, _ := newFS(t)
 		f.Write(ctx, "Büro 1.pdf", strings.NewReader("0123456789"))
@@ -519,5 +559,27 @@ func TestDAVContentTypeComesFromTheExtensionNotTheServer(t *testing.T) {
 	ServeFile(rec, httptest.NewRequest("GET", "/x", nil), d, "evil.pdf", false)
 	if ct := rec.Header().Get("Content-Type"); ct != "application/pdf" {
 		t.Errorf("content type %q, want application/pdf", ct)
+	}
+}
+
+func TestIsPDF(t *testing.T) {
+	cases := map[string]bool{
+		"scan.pdf":     true,
+		"scan.PDF":     true,
+		"scan.PdF":     true,
+		"scan.txt":     false,
+		".scan.pdf":    false, // hidden/incomplete-transfer marker files
+		"noext":        false,
+		"a/b/c.pdf":    true,
+		"a/.b/c.pdf":   true, // only the file's own name counts
+		"a/b/.c.pdf":   false,
+		"clip.mp4":     false,
+		"sheet.xlsx":   false,
+		"scan.pdf.mp4": false,
+	}
+	for name, want := range cases {
+		if got := IsPDF(name); got != want {
+			t.Errorf("IsPDF(%q) = %v, want %v", name, got, want)
+		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"time"
@@ -19,7 +20,18 @@ import (
 type Client struct {
 	BaseURL string
 	HTTP    *http.Client
+	// How long an OCR call waits for an unavailable sidecar to come back
+	// (see post), and how often it tries again meanwhile.
+	WaitFor    time.Duration
+	RetryEvery time.Duration
 }
+
+// The sidecar restarts after its GPU stopped working; loading the models
+// again takes a minute or two, longer on a slow disk.
+const (
+	defaultWaitFor    = 10 * time.Minute
+	defaultRetryEvery = 5 * time.Second
+)
 
 // Surya's recognition model runs on CPU in the common case (no GPU
 // passthrough on macOS Docker Desktop; see docker-compose.yml), so a dense
@@ -29,7 +41,7 @@ const pageTimeout = 5 * time.Minute
 
 func New(baseURL string) *Client {
 	// No client-wide timeout: each call sets its own, scaled to its pages.
-	return &Client{BaseURL: baseURL, HTTP: &http.Client{}}
+	return &Client{BaseURL: baseURL, HTTP: &http.Client{}, WaitFor: defaultWaitFor, RetryEvery: defaultRetryEvery}
 }
 
 type recognizeResponse struct {
@@ -38,7 +50,37 @@ type recognizeResponse struct {
 
 type recognizeBatchResponse struct {
 	Texts []string `json:"texts"`
+	// Pages is missing from sidecars that predate text layers.
+	Pages []Page `json:"pages"`
 }
+
+// Line is one line of text the OCR engine read, with where it was read:
+// BBox is [x0, y0, x1, y1] in pixels of the page image, origin top left.
+type Line struct {
+	Text string     `json:"text"`
+	BBox [4]float64 `json:"bbox"`
+}
+
+// Page is what the OCR engine read on one page image: its text, and the
+// lines it is made of with their positions, for a text layer (see
+// AddTextLayer). Width and Height are the image's size in pixels.
+type Page struct {
+	Text   string `json:"text"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+	Lines  []Line `json:"lines"`
+}
+
+// LayerPage is one page of a PDF to give a text layer: Index is the page's
+// 0-based number in the PDF, and the rest is what OCR read on its image.
+type LayerPage struct {
+	Index int `json:"page"`
+	Page
+}
+
+// ErrUnsupportedPDF means the sidecar won't add a text layer to this PDF
+// without harming it (it is encrypted or signed, for example).
+var ErrUnsupportedPDF = errors.New("this PDF can't be given a text layer")
 
 // errNoBatchEndpoint means the sidecar predates /ocr/batch.
 var errNoBatchEndpoint = errors.New("ocr service has no batch endpoint")
@@ -103,8 +145,104 @@ func (c *Client) RecognizeBatch(ctx context.Context, pngs [][]byte) ([]string, e
 	return rr.Texts, nil
 }
 
+// RecognizeLayout is RecognizeBatch with each page's lines and their
+// positions as well, which a text layer is made from. It needs a sidecar
+// that returns them (no fallback to older ones).
+func (c *Client) RecognizeLayout(ctx context.Context, pngs [][]byte) ([]Page, error) {
+	if len(pngs) == 0 {
+		return nil, nil
+	}
+	var rr recognizeBatchResponse
+	err := c.post(ctx, "/ocr/batch", "files", pngs, &rr)
+	if errors.Is(err, errNoBatchEndpoint) || (err == nil && rr.Pages == nil) {
+		return nil, errors.New("the OCR service is too old to report where text is on the page — update the docifier-ocr image")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(rr.Pages) != len(pngs) {
+		return nil, fmt.Errorf("ocr service returned %d pages for %d images", len(rr.Pages), len(pngs))
+	}
+	return rr.Pages, nil
+}
+
+// textLayerTimeout bounds one AddTextLayer call. Writing the layer is quick
+// next to OCR (no models involved), but the whole PDF goes both ways.
+const textLayerTimeout = 5 * time.Minute
+
+// AddTextLayer sends a PDF and what OCR read on some of its pages, and gets
+// back the PDF with an invisible text layer on those pages, so it can be
+// searched and its text copied. The scanned images are left as they are.
+// It fails with ErrUnsupportedPDF for a PDF the sidecar won't change.
+func (c *Client) AddTextLayer(ctx context.Context, pdf []byte, pages []LayerPage) ([]byte, error) {
+	layout, err := json.Marshal(map[string][]LayerPage{"pages": pages})
+	if err != nil {
+		return nil, fmt.Errorf("encode layout: %w", err)
+	}
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	part, err := w.CreateFormFile("file", "document.pdf")
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	if _, err := part.Write(pdf); err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	if err := w.WriteField("layout", string(layout)); err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	if err := w.Close(); err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, textLayerTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/pdf/text-layer", &body)
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("call ocr service (is it running on %s?): %w", c.BaseURL, err)
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return nil, errors.New("the OCR service can't add text layers yet — update the docifier-ocr image")
+	case http.StatusUnprocessableEntity:
+		return nil, fmt.Errorf("%w: %s", ErrUnsupportedPDF, detail(respBody))
+	default:
+		return nil, fmt.Errorf("ocr service returned %s: %s", resp.Status, detail(respBody))
+	}
+	if !bytes.HasPrefix(respBody, []byte("%PDF")) {
+		return nil, errors.New("ocr service did not return a PDF")
+	}
+	return respBody, nil
+}
+
+// detail is the message in a FastAPI error body ({"detail": "..."}), or the
+// body itself.
+func detail(body []byte) string {
+	var e struct {
+		Detail string `json:"detail"`
+	}
+	if json.Unmarshal(body, &e) == nil && e.Detail != "" {
+		return e.Detail
+	}
+	return string(body)
+}
+
 // post sends the images as multipart form files under field and decodes the
-// JSON response into out.
+// JSON response into out. While the sidecar is unavailable (not answering,
+// or 503: still loading its models, or restarting after its GPU stopped
+// working) it waits and tries again, up to c.WaitFor, so documents queued
+// meanwhile are read once it is back instead of failing one after another.
 func (c *Client) post(ctx context.Context, path, field string, pngs [][]byte, out any) error {
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
@@ -121,17 +259,52 @@ func (c *Client) post(ctx context.Context, path, field string, pngs [][]byte, ou
 		return fmt.Errorf("build request: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, pageTimeout*time.Duration(len(pngs)))
+	giveUp := time.Now().Add(c.WaitFor)
+	logged := false
+	for {
+		err := c.postOnce(ctx, path, w.FormDataContentType(), body.Bytes(), len(pngs), out)
+		var u unavailableError
+		if !errors.As(err, &u) || !time.Now().Before(giveUp) {
+			return err
+		}
+		if !logged {
+			log.Printf("%v; waiting for it (up to %s)", err, time.Until(giveUp).Round(time.Second))
+			logged = true
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(c.RetryEvery):
+		}
+	}
+}
+
+// unavailableError means the sidecar can't take requests right now, but
+// may again soon.
+type unavailableError struct{ err error }
+
+func (e unavailableError) Error() string { return e.err.Error() }
+func (e unavailableError) Unwrap() error { return e.err }
+
+// postOnce is one attempt of post.
+func (c *Client) postOnce(ctx context.Context, path, contentType string, body []byte, pages int, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, pageTimeout*time.Duration(pages))
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, &body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
 	}
-	req.Header.Set("Content-Type", w.FormDataContentType())
+	req.Header.Set("Content-Type", contentType)
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return fmt.Errorf("call ocr service (is it running on %s?): %w", c.BaseURL, err)
+		err = fmt.Errorf("call ocr service (is it running on %s?): %w", c.BaseURL, err)
+		if ctx.Err() == nil {
+			// Not answering at all (refused, reset, name not found while
+			// its container restarts), rather than too slow.
+			return unavailableError{err}
+		}
+		return err
 	}
 	defer resp.Body.Close()
 
@@ -141,6 +314,9 @@ func (c *Client) post(ctx context.Context, path, field string, pngs [][]byte, ou
 	}
 	if resp.StatusCode == http.StatusNotFound && path != "/ocr" {
 		return errNoBatchEndpoint
+	}
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		return unavailableError{fmt.Errorf("ocr service returned %s: %s", resp.Status, detail(respBody))}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("ocr service returned %s: %s", resp.Status, string(respBody))

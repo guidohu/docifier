@@ -5,6 +5,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"docifier/internal/app"
 	"docifier/internal/config"
 	"docifier/internal/extract"
+	"docifier/internal/ocr"
 	"docifier/internal/ollama"
 	"docifier/internal/storage"
 	"docifier/internal/store"
@@ -79,6 +81,21 @@ func (p *Pipeline) Process(ctx context.Context, user, path string) {
 		p.recordError(user, path, "extract", "the input folder is not available — check it in Settings")
 		return
 	}
+	// With the text layer on, scans get an invisible OCR text layer written
+	// into the inbox file. The file is replaced only if it is still the one
+	// read here, so remember what it looked like before reading it.
+	textLayer, err := db.TextLayer(user)
+	if err != nil {
+		log.Printf("read text layer setting for %s: %v", user, err)
+	}
+	var before storage.Entry
+	if textLayer {
+		if before, err = upload.Stat(ctx, path); err != nil {
+			log.Printf("stat %s: %v (no text layer this time)", path, err)
+			textLayer = false
+		}
+	}
+
 	// The renderer needs a file on this machine: the file itself for a
 	// folder on the server, a temporary download for ownCloud.
 	start := time.Now()
@@ -91,12 +108,13 @@ func (p *Pipeline) Process(ctx context.Context, user, path string) {
 	}
 	defer cleanup()
 
-	fullText, images, err := extract.ExtractText(ctx, p.App.OCRClient(), local, p.Cfg.MaxPagesForVision, p.Cfg.RenderDPI, rec)
+	read, err := extract.Read(ctx, p.App.OCRClient(), local, p.Cfg.MaxPagesForVision, p.Cfg.RenderDPI, textLayer, rec)
 	if err != nil {
 		log.Printf("extract %s: %v", path, err)
 		p.recordError(user, path, "extract", err.Error())
 		return
 	}
+	fullText, images := read.Text, read.Images
 
 	setStage(db, user, path, "embed")
 	start = time.Now()
@@ -156,14 +174,25 @@ func (p *Pipeline) Process(ctx context.Context, user, path string) {
 	}
 
 	setStage(db, user, path, "suggest")
+	naming, err := db.NamingPrefs(user)
+	if err != nil {
+		log.Printf("filename preferences of %s: %v (using the default)", user, err)
+	}
 	start = time.Now()
-	sg, err := suggest.Suggest(ctx, client, models.VisionModel, doc, embedding, neighbors, corrections, p.Cfg.TopKCorrections, p.Cfg.MaxDirCandidates,
+	sg, err := suggest.Suggest(ctx, client, models.VisionModel, doc, embedding, neighbors, corrections, p.Cfg.TopKCorrections, p.Cfg.MaxDirCandidates, naming,
 		progressReporter(db, user, path, "suggest"))
 	rec.Since(timing.Suggest, start)
 	if err != nil {
 		log.Printf("suggest %s: %v", path, err)
 		p.recordError(user, path, "suggest", err.Error())
 		return
+	}
+
+	// Before the document shows up for review, so it can't be accepted
+	// (and moved) while its file is being replaced.
+	if textLayer {
+		setStage(db, user, path, "textlayer")
+		p.makeSearchable(ctx, upload, path, local, before, read.Layout, rec)
 	}
 
 	start = time.Now()
@@ -218,6 +247,42 @@ func (p *Pipeline) Process(ctx context.Context, user, path string) {
 	}
 
 	log.Printf("queued for review: %s -> %s/%s (confidence %.2f)", path, sg.SuggestedDir, sg.SuggestedFilename, sg.Confidence)
+}
+
+// makeSearchable gives the inbox file an invisible text layer made from the
+// OCR results (reading the pages past the first few first), replacing the
+// file in one step and only if it hasn't changed since it was read (was).
+// A file whose pages all have text of their own is left as it is. Failing
+// here doesn't fail the document: its suggestion is fine either way, and
+// the file just stays as it was.
+func (p *Pipeline) makeSearchable(ctx context.Context, upload storage.FS, path, local string, was storage.Entry, known []ocr.LayerPage, rec *timing.Recorder) {
+	data, err := extract.SearchablePDF(ctx, p.App.OCRClient(), local, p.Cfg.MaxPagesForVision, p.Cfg.RenderDPI, known, rec)
+	switch {
+	case errors.Is(err, ocr.ErrUnsupportedPDF):
+		log.Printf("text layer for %s: %v (left as it was)", path, err)
+		rec.SetNote("Not made searchable: " + err.Error())
+		return
+	case err != nil:
+		log.Printf("text layer for %s: %v (left as it was)", path, err)
+		rec.SetNote("Could not make the PDF searchable: " + err.Error())
+		return
+	case data == nil:
+		return // nothing to add
+	}
+
+	start := time.Now()
+	err = storage.ReplaceIfUnchanged(ctx, upload, path, was, data)
+	rec.Since(timing.TextLayer, start)
+	switch {
+	case errors.Is(err, storage.ErrChanged):
+		log.Printf("text layer for %s: the file changed while it was being processed, so it was left as it is", path)
+		rec.SetNote("Not made searchable: the file changed while it was being read")
+	case err != nil:
+		log.Printf("text layer for %s: replace the file: %v", path, err)
+		rec.SetNote("Could not make the PDF searchable: " + err.Error())
+	default:
+		log.Printf("added a text layer to %s", path)
+	}
 }
 
 func (p *Pipeline) recordError(user, path, stage, msg string) {

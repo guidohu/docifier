@@ -212,6 +212,17 @@ func (u *Union) Write(ctx context.Context, rel string, r io.Reader) error {
 	return fs.Write(ctx, rest, r)
 }
 
+func (u *Union) Replace(ctx context.Context, rel string, r io.Reader) error {
+	fs, rest, err := u.mounted(rel)
+	if err != nil {
+		return err
+	}
+	if rest == "" {
+		return fmt.Errorf("%s is a folder", rel)
+	}
+	return fs.Replace(ctx, rest, r)
+}
+
 func (u *Union) MkdirAll(ctx context.Context, rel string) error {
 	rel, err := Clean(rel)
 	if err != nil {

@@ -45,6 +45,18 @@ export function rejectPending(id) {
   return request(`/api/pending/${id}/reject`, { method: 'POST' })
 }
 
+// Deletes the document from the inbox folder for good (a bad scan, say) and
+// drops it from the queue.
+export function deletePending(id) {
+  return request(`/api/pending/${id}`, { method: 'DELETE' })
+}
+
+// Deletes every document under “Not filed” the same way. Resolves to
+// { deleted, failed, error }.
+export function deleteRejectedPending() {
+  return request('/api/pending/delete-rejected', { method: 'POST' })
+}
+
 // Documents docifier moved into the archive, newest first; q keeps those
 // matching every word of it (name, destination, type, date or summary).
 export function fetchAccepted(limit = 10, { q = '', offset = 0 } = {}) {
@@ -116,6 +128,28 @@ export function saveSettings(settings) {
   })
 }
 
+// How suggested filenames are dated: { dateMode: 'auto' | 'always' | 'never',
+// dateFormat: '' (as in the folder) | 'YYYY-MM-DD' | ..., formats: [...] }.
+export function fetchNaming() {
+  return request('/api/settings/naming')
+}
+
+export function saveNaming({ dateMode, dateFormat }) {
+  return request('/api/settings/naming', {
+    method: 'PUT',
+    body: JSON.stringify({ dateMode, dateFormat }),
+  })
+}
+
+// Turns on or off whether scans arriving in the inbox get an invisible OCR
+// text layer written into the file. Returns the settings.
+export function saveTextLayer(enabled) {
+  return request('/api/settings/text-layer', {
+    method: 'PUT',
+    body: JSON.stringify({ enabled }),
+  })
+}
+
 // Gives one of the user's SMB scanner folders a new password and returns
 // its login with the password (shown once).
 export function resetSmbPassword(account) {
@@ -181,11 +215,14 @@ export function archiveFileUrl(path, { download = false } = {}) {
 }
 
 // How long processing took, step by step: { index, review }, each with
-// files, totalMs, pages, ocrPages, steps [{ name, ms }] and since.
+// files, totalMs, pages, ocrPages, steps [{ name, ms }] and since; and how
+// often suggestions were kept: quality { decisions, folderKept,
+// filenameKept, bothKept, since, months [{ month, ...the same counts }] }.
 export function fetchStats() {
   return request('/api/stats')
 }
 
+// Clears the timings only; suggestion quality stays.
 export function clearStats() {
   return request('/api/stats', { method: 'DELETE' })
 }

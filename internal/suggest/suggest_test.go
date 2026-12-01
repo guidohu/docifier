@@ -65,12 +65,12 @@ func dirEntry(dir, filename string, embedding []float32) store.CatalogEntry {
 // TestCandidateDirsSurfacesBothSidesOfAnAmbiguousFiling guards the exact
 // scenario retrieval-based suggestion exists to fix: a kind of document
 // that's genuinely been filed under two different folders historically
-// (e.g. "_Family" and "_Guido") must come back as two separate candidates,
+// (e.g. "_Family" and "_Alex") must come back as two separate candidates,
 // not collapsed into a single winner.
 func TestCandidateDirsSurfacesBothSidesOfAnAmbiguousFiling(t *testing.T) {
 	neighbors := []store.CatalogEntry{
 		dirEntry("_Family", "2024-03-01_dentist.pdf", []float32{1, 1, 0}),
-		dirEntry("_Guido", "2023-11-02_dentist.pdf", []float32{1, 0.95, 0}),
+		dirEntry("_Alex", "2023-11-02_dentist.pdf", []float32{1, 0.95, 0}),
 		dirEntry("_Family", "2022-07-10_dentist.pdf", []float32{1, 0.9, 0}),
 	}
 	query := []float32{1, 1, 0}
@@ -82,8 +82,8 @@ func TestCandidateDirsSurfacesBothSidesOfAnAmbiguousFiling(t *testing.T) {
 	if got[0].Dir != "_Family" || got[0].Count != 2 {
 		t.Errorf("expected _Family first with count 2, got %+v", got[0])
 	}
-	if got[1].Dir != "_Guido" || got[1].Count != 1 {
-		t.Errorf("expected _Guido second with count 1, got %+v", got[1])
+	if got[1].Dir != "_Alex" || got[1].Count != 1 {
+		t.Errorf("expected _Alex second with count 1, got %+v", got[1])
 	}
 }
 
@@ -190,7 +190,7 @@ func fakeModel(t *testing.T, response string, prompt *string) *ollama.Client {
 func TestNeighborInfosUsesArchiveRelativePathsAndScores(t *testing.T) {
 	neighbors := []store.CatalogEntry{
 		dirEntry("_Family/Wohnen", "20250325_Umzugsservice.pdf", []float32{1, 0}),
-		dirEntry("_Guido", "other.pdf", []float32{0, 1}),
+		dirEntry("_Alex", "other.pdf", []float32{0, 1}),
 	}
 	got := NeighborInfos(neighbors, []float32{1, 0}, 1)
 	if len(got) != 1 {
@@ -204,7 +204,7 @@ func TestNeighborInfosUsesArchiveRelativePathsAndScores(t *testing.T) {
 	}
 }
 
-const letterWithThreeDates = "Umzugsservice AG\nBern, 25. März 2025\nZahlbar bis 30.04.2025\nUmzug am 20.03.2025\n"
+const letterWithThreeDates = "Umzugsservice AG\nMusterstadt, 25. März 2025\nZahlbar bis 30.04.2025\nUmzug am 20.03.2025\n"
 
 func TestAnalyzeReturnsRankedDatesAndSummary(t *testing.T) {
 	var prompt string
@@ -349,11 +349,11 @@ func TestSuggestGivesTheModelSummaryFolderAndSimilarPaths(t *testing.T) {
 
 	neighbors := []store.CatalogEntry{
 		dirEntry("_Family", "20250325_Umzugsservice.pdf", []float32{1, 0}),
-		dirEntry("_Guido", "20240101_Versicherung.pdf", []float32{0.5, 1}),
+		dirEntry("_Alex", "20240101_Versicherung.pdf", []float32{0.5, 1}),
 	}
 	doc := &extract.Document{DocType: "letter", DocDate: "2025-03-25", Dates: []extract.DateCandidate{{Date: "2025-03-25"}}, Summary: "Umzug bestätigt."}
 
-	sg, err := Suggest(context.Background(), client, "m", doc, []float32{1, 0}, neighbors, nil, 3, 3, nil)
+	sg, err := Suggest(context.Background(), client, "m", doc, []float32{1, 0}, neighbors, nil, 3, 3, store.NamingPrefs{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +361,7 @@ func TestSuggestGivesTheModelSummaryFolderAndSimilarPaths(t *testing.T) {
 		"Umzug bestätigt.",
 		"Target folder: _Family",
 		"- _Family/20250325_Umzugsservice.pdf (similarity 1.00)",
-		"- _Guido/20240101_Versicherung.pdf",
+		"- _Alex/20240101_Versicherung.pdf",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt is missing %q:\n%s", want, prompt)
@@ -381,7 +381,7 @@ func TestAnalyzeKeepsDatesFoundInTheTextThatTheModelDidNotRate(t *testing.T) {
 	var prompt string
 	client := fakeModel(t, `{"dates":[{"date":"2025-03-25","label":"Briefdatum","probability":0.9}],"summary":"s"}`, &prompt)
 
-	text := "Bern, 25. März 2025\nBetreff: Adressänderung\n" + strings.Repeat("x ", 3000) + "\nAntwort bis 28. April 2025"
+	text := "Musterstadt, 25. März 2025\nBetreff: Adressänderung\n" + strings.Repeat("x ", 3000) + "\nAntwort bis 28. April 2025"
 	res, err := Analyze(context.Background(), client, "m", text, 200, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -393,7 +393,7 @@ func TestAnalyzeKeepsDatesFoundInTheTextThatTheModelDidNotRate(t *testing.T) {
 	}
 	// The model is shown what the parser found, with context, even from
 	// beyond the part of the text it is given.
-	for _, want := range []string{`- 2025-03-25 (occurs once): "Bern, 25. März 2025`, `- 2025-04-28 (occurs once): "`, "Antwort bis 28. April 2025"} {
+	for _, want := range []string{`- 2025-03-25 (occurs once): "Musterstadt, 25. März 2025`, `- 2025-04-28 (occurs once): "`, "Antwort bis 28. April 2025"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt is missing %q:\n%s", want, prompt)
 		}
@@ -456,7 +456,7 @@ func TestAnalyzeWithFewDatesSaysAllWereShown(t *testing.T) {
 func TestAnalyzeStillReturnsFoundDatesWhenTheModelFails(t *testing.T) {
 	for name, response := range map[string]string{"not json": `nonsense`} {
 		client := fakeModel(t, response, nil)
-		res, err := Analyze(context.Background(), client, "m", "Bern, 25. März 2025", 2000, nil)
+		res, err := Analyze(context.Background(), client, "m", "Musterstadt, 25. März 2025", 2000, nil)
 		dates, summary := res.Dates, res.Summary
 		if err == nil {
 			t.Errorf("%s: expected an error", name)
@@ -467,7 +467,7 @@ func TestAnalyzeStillReturnsFoundDatesWhenTheModelFails(t *testing.T) {
 	}
 
 	down := ollama.New("http://127.0.0.1:1")
-	res, err := Analyze(context.Background(), down, "m", "Bern, 25. März 2025", 2000, nil)
+	res, err := Analyze(context.Background(), down, "m", "Musterstadt, 25. März 2025", 2000, nil)
 	dates := res.Dates
 	if err == nil || len(dates) != 1 {
 		t.Errorf("unreachable model: got (%+v, %v)", dates, err)
@@ -479,7 +479,7 @@ func TestAnalyzeStillReturnsFoundDatesWhenTheModelFails(t *testing.T) {
 func TestAnalyzeAndSuggestKeepTheExactPromptSent(t *testing.T) {
 	var sent string
 	client := fakeModel(t, `{"dates":[],"summary":"s"}`, &sent)
-	res, err := Analyze(context.Background(), client, "vision-1", "Bern, 25. März 2025", 2000, nil)
+	res, err := Analyze(context.Background(), client, "vision-1", "Musterstadt, 25. März 2025", 2000, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -492,7 +492,7 @@ func TestAnalyzeAndSuggestKeepTheExactPromptSent(t *testing.T) {
 
 	client = fakeModel(t, `{"name":"X","rationale":"r"}`, &sent)
 	neighbors := []store.CatalogEntry{dirEntry("post", "20250325_A.pdf", []float32{1, 0})}
-	sg, err := Suggest(context.Background(), client, "vision-1", &extract.Document{Summary: "s"}, []float32{1, 0}, neighbors, nil, 3, 3, nil)
+	sg, err := Suggest(context.Background(), client, "vision-1", &extract.Document{Summary: "s"}, []float32{1, 0}, neighbors, nil, 3, 3, store.NamingPrefs{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,7 +504,7 @@ func TestAnalyzeAndSuggestKeepTheExactPromptSent(t *testing.T) {
 	}
 
 	client = fakeModel(t, `{"suggested_dir":"Inbox","suggested_filename":"a.pdf"}`, &sent)
-	sg, err = Suggest(context.Background(), client, "vision-1", &extract.Document{Summary: "s"}, []float32{1, 0}, nil, nil, 3, 3, nil)
+	sg, err = Suggest(context.Background(), client, "vision-1", &extract.Document{Summary: "s"}, []float32{1, 0}, nil, nil, 3, 3, store.NamingPrefs{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -517,7 +517,7 @@ func TestAnalyzeAndSuggestKeepTheExactPromptSent(t *testing.T) {
 // when improving a prompt, so it is kept along with what was wrong with it.
 func TestAnalyzeKeepsAnUnusableResponse(t *testing.T) {
 	client := fakeModel(t, `Sure! Here are the dates: none.`, nil)
-	res, err := Analyze(context.Background(), client, "m", "Bern, 25. März 2025", 2000, nil)
+	res, err := Analyze(context.Background(), client, "m", "Musterstadt, 25. März 2025", 2000, nil)
 	if err == nil {
 		t.Fatal("expected an error for a response that isn't JSON")
 	}
@@ -528,7 +528,7 @@ func TestAnalyzeKeepsAnUnusableResponse(t *testing.T) {
 
 func TestAnalyzeKeepsThePromptEvenWhenTheModelFails(t *testing.T) {
 	down := ollama.New("http://127.0.0.1:1")
-	res, err := Analyze(context.Background(), down, "m", "Bern, 25. März 2025", 2000, nil)
+	res, err := Analyze(context.Background(), down, "m", "Musterstadt, 25. März 2025", 2000, nil)
 	if err == nil || res.Prompt.Text == "" || res.Prompt.Error == "" {
 		t.Errorf("expected an error and the prompt, got (%+v, %v)", res.Prompt, err)
 	}

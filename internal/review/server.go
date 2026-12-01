@@ -47,8 +47,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/pending", s.handleAPIPending)
 	mux.HandleFunc("POST /api/pending/{id}/accept", s.handleAPIAccept)
 	mux.HandleFunc("POST /api/pending/{id}/reject", s.handleAPIReject)
+	mux.HandleFunc("DELETE /api/pending/{id}", s.handleAPIDeletePending)
 	mux.HandleFunc("POST /api/pending/{id}/retry", s.handleAPIRetry)
 	mux.HandleFunc("POST /api/pending/reprocess-all", s.handleAPIReprocessAll)
+	mux.HandleFunc("POST /api/pending/delete-rejected", s.handleAPIDeleteRejected)
 	mux.HandleFunc("POST /api/pending/{id}/undo", s.handleAPIUndo)
 	mux.HandleFunc("GET /api/accepted", s.handleAPIAccepted)
 	mux.HandleFunc("GET /api/pending/{id}/file", s.handleAPIPendingFile)
@@ -66,6 +68,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/stats", s.handleAPIClearStats)
 	mux.HandleFunc("GET /api/settings", s.handleAPIGetSettings)
 	mux.HandleFunc("PUT /api/settings", s.handleAPIPutSettings)
+	mux.HandleFunc("PUT /api/settings/text-layer", s.handleAPIPutTextLayer)
+	mux.HandleFunc("GET /api/settings/naming", s.handleAPIGetNaming)
+	mux.HandleFunc("PUT /api/settings/naming", s.handleAPIPutNaming)
 	mux.HandleFunc("GET /api/ollama/tags", s.handleAPIOllamaTags)
 	mux.HandleFunc("GET /api/system", s.handleAPISystem)
 	mux.HandleFunc("POST /api/browse", s.handleAPIBrowse)
@@ -477,6 +482,102 @@ func (s *Server) handleAPIReject(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// handleAPIDeletePending deletes a document the user doesn't want to file —
+// a scan with the wrong settings, or one that came out unreadable — from the
+// upload folder, and drops it from the queue. Only documents waiting for a
+// decision can be deleted: not one being read (the pipeline would bring it
+// back), and not an accepted one (its file is in the archive now). A file
+// that is already gone is fine; the queue item goes either way.
+func (s *Server) handleAPIDeletePending(w http.ResponseWriter, r *http.Request) {
+	user, u := s.userOf(r)
+	id, err := parseID(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	db := s.App.DB
+	item, err := db.PendingByID(user, id)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "not found")
+		return
+	}
+	switch item.Status {
+	case "processing":
+		writeJSONError(w, http.StatusConflict, "this document is being read right now — wait until it's done, then delete it")
+		return
+	case "accepted":
+		writeJSONError(w, http.StatusConflict, "this document has already been filed")
+		return
+	}
+
+	upload := u.Upload()
+	if upload == nil {
+		writeJSONError(w, http.StatusConflict, "the inbox folder is not available — check it in Settings")
+		return
+	}
+	if err := upload.Remove(r.Context(), item.SourcePath); err != nil && !errors.Is(err, storage.ErrNotExist) {
+		writeJSONError(w, http.StatusBadGateway, "delete the file: "+err.Error())
+		return
+	}
+
+	if ok, err := db.DeletePending(user, id); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "the file was deleted, but updating the queue failed: "+err.Error())
+		return
+	} else if !ok {
+		// Its status changed in the meantime (a Reprocess started); the
+		// pipeline will report the missing file on that item.
+		log.Printf("delete pending %d of %s: the file was deleted, but the item changed meanwhile", id, user)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type deleteRejectedResponse struct {
+	Deleted int    `json:"deleted"`
+	Failed  int    `json:"failed"`
+	Error   string `json:"error,omitempty"` // the first failure, to show
+}
+
+// handleAPIDeleteRejected deletes every document the user set aside (the
+// *Not filed* list) from the upload folder and drops them from the queue,
+// in one go. A file that can't be deleted keeps its item, so nothing
+// disappears from the list while its file stays behind; the response counts
+// both and carries the first error.
+func (s *Server) handleAPIDeleteRejected(w http.ResponseWriter, r *http.Request) {
+	user, u := s.userOf(r)
+	db := s.App.DB
+	upload := u.Upload()
+	if upload == nil {
+		writeJSONError(w, http.StatusConflict, "the inbox folder is not available — check it in Settings")
+		return
+	}
+	items, err := db.PendingByStatus(user, "rejected")
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var resp deleteRejectedResponse
+	fail := func(msg string) {
+		resp.Failed++
+		if resp.Error == "" {
+			resp.Error = msg
+		}
+	}
+	for _, item := range items {
+		if err := upload.Remove(r.Context(), item.SourcePath); err != nil && !errors.Is(err, storage.ErrNotExist) {
+			fail(fmt.Sprintf("delete %s: %v", item.SourcePath, err))
+			continue
+		}
+		if ok, err := db.DeletePending(user, item.ID); err != nil {
+			fail(fmt.Sprintf("%s was deleted, but updating the queue failed: %v", item.SourcePath, err))
+			continue
+		} else if !ok {
+			log.Printf("delete rejected %d of %s: the file was deleted, but the item changed meanwhile", item.ID, user)
+		}
+		resp.Deleted++
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 // handleAPIRetry re-runs the full pipeline for a previously-failed (or any
 // other) pending item's source file, without needing to touch the file or
 // restart the app. Runs in the background — processing can take a while —
@@ -813,8 +914,9 @@ type archiveEntryDTO struct {
 	// files), "partial" (a folder: some of its files), "processing" (a file
 	// being indexed right now, or a folder with such a file anywhere in it,
 	// subfolders included), "none", or "" when
-	// unknown (a folder with no files, or one in ownCloud before the archive
-	// was listed). IndexedFiles of TotalFiles are the numbers for a folder;
+	// unknown or not applicable (a file that isn't a PDF, a folder with no
+	// PDFs, or one in ownCloud before the archive was listed). IndexedFiles
+	// of TotalFiles are the PDFs of a folder;
 	// NameOnly marks a file indexed by its name only (no text was read).
 	Index        string `json:"index,omitempty"`
 	IndexedFiles int    `json:"indexedFiles,omitempty"`
@@ -879,19 +981,24 @@ type archiveBrowseResponse struct {
 	Indexing bool `json:"indexing,omitempty"`
 }
 
-// dirStats walks dir and returns the total number of files, their combined
-// size, and how many of them are indexed (in sources). A folder that can't
-// be read counts as empty rather than failing the whole listing.
-func dirStats(ctx context.Context, f storage.FS, dir string, sources map[string]string) (count int, size int64, indexed int) {
+// dirStats walks dir and returns the total number of files and their
+// combined size, and of those, how many are PDFs (the files indexing looks
+// at) and how many of these are indexed (in sources). A folder that can't be
+// read counts as empty rather than failing the whole listing.
+func dirStats(ctx context.Context, f storage.FS, dir string, sources map[string]string) (count int, size int64, pdfs, indexed int) {
 	storage.Walk(ctx, f, dir, func(rel string, e storage.Entry) error {
 		count++
 		size += e.Size
+		if !storage.IsPDF(rel) {
+			return nil
+		}
+		pdfs++
 		if _, ok := sources[rel]; ok {
 			indexed++
 		}
 		return nil
 	})
-	return count, size, indexed
+	return count, size, pdfs, indexed
 }
 
 // handleAPIArchiveBrowse lists the contents of a folder in the user's
@@ -967,8 +1074,7 @@ func (s *Server) handleAPIArchiveBrowse(w http.ResponseWriter, r *http.Request) 
 			// per folder in ownCloud, so only the former; for the latter the
 			// last listing of the archive tells how much is indexed.
 			if leaf, _ := storage.Resolve(archive, childRel); stats && leaf.Kind() == storage.KindLocal {
-				dto.FileCount, dto.DirSize, dto.IndexedFiles = dirStats(ctx, archive, childRel, sources)
-				dto.TotalFiles = dto.FileCount
+				dto.FileCount, dto.DirSize, dto.TotalFiles, dto.IndexedFiles = dirStats(ctx, archive, childRel, sources)
 				dto.Index = indexState(dto.IndexedFiles, dto.TotalFiles)
 			} else if stats && listedTotal != nil {
 				dto.TotalFiles, dto.IndexedFiles = listedTotal[e.Name], listedIndexed[e.Name]
@@ -982,7 +1088,7 @@ func (s *Server) handleAPIArchiveBrowse(w http.ResponseWriter, r *http.Request) 
 			if !e.ModTime.IsZero() {
 				dto.ModTime = e.ModTime.Format("2006-01-02 15:04:05")
 			}
-			if stats {
+			if stats && storage.IsPDF(childRel) { // other files aren't indexed, so get no state
 				dto.Index = "none"
 				if src, ok := sources[childRel]; ok {
 					dto.Index, dto.NameOnly = "indexed", src == "path"
@@ -1011,18 +1117,27 @@ func (s *Server) handleAPIArchiveBrowse(w http.ResponseWriter, r *http.Request) 
 // statsResponse sums up how long processing took, step by step: Index for
 // the files of the archive, Review for new documents in the review queue.
 type statsResponse struct {
-	Index  store.ProcessingTotals `json:"index"`
-	Review store.ProcessingTotals `json:"review"`
+	Index   store.ProcessingTotals  `json:"index"`
+	Review  store.ProcessingTotals  `json:"review"`
+	Quality store.SuggestionQuality `json:"quality"`
 }
 
+// qualityMonths is how many months of suggestion quality the statistics
+// list.
+const qualityMonths = 12
+
 // handleAPIStats returns where the user's indexing and review pipeline
-// spend their time, for the statistics in Settings.
+// spend their time, and how often their suggestions were kept, for the
+// statistics in Settings.
 func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 	user, _ := s.userOf(r)
 	var resp statsResponse
 	var err error
 	if resp.Index, err = s.App.DB.ProcessingTotalsOf(user, store.StatsIndex); err == nil {
 		resp.Review, err = s.App.DB.ProcessingTotalsOf(user, store.StatsReview)
+	}
+	if err == nil {
+		resp.Quality, err = s.App.DB.SuggestionQualityOf(user, qualityMonths)
 	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -1031,8 +1146,9 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// handleAPIClearStats forgets the user's statistics, e.g. to measure again
-// after a change of hardware or settings.
+// handleAPIClearStats forgets the user's timings, e.g. to measure again
+// after a change of hardware or settings. Suggestion quality comes from the
+// decisions suggestions learn from, so it stays.
 func (s *Server) handleAPIClearStats(w http.ResponseWriter, r *http.Request) {
 	user, _ := s.userOf(r)
 	if err := s.App.DB.ClearProcessing(user); err != nil {
@@ -1185,6 +1301,10 @@ type settingsDTO struct {
 	Models modelsDTO `json:"models"`
 	// SMBEnabled says whether upload folders can be SMB scanner folders.
 	SMBEnabled bool `json:"smbEnabled"`
+	// TextLayer says whether scans in the inbox get an invisible OCR text
+	// layer written into the file. Read-only here: it is changed with
+	// PUT /api/settings/text-layer, so saving folders leaves it alone.
+	TextLayer bool `json:"textLayer"`
 	// NewSMBLogins are the logins of SMB folders the save just created, with
 	// their passwords (only in the response to that save).
 	NewSMBLogins []smbLoginDTO `json:"newSmbLogins,omitempty"`
@@ -1194,8 +1314,13 @@ func (s *Server) settingsDTO(r *http.Request, u *app.UserState) settingsDTO {
 	st := u.Settings()
 	localRoot, _ := s.App.LocalRootFor(u.Name())
 	m := s.App.Models()
+	textLayer, err := s.App.DB.TextLayer(u.Name())
+	if err != nil {
+		log.Printf("read text layer setting for %s: %v", u.Name(), err)
+	}
 	return settingsDTO{
 		SMBEnabled: s.App.SMB() != nil,
+		TextLayer:  textLayer,
 		Uploads:    s.folderDTOs(r, u.Name(), st.Uploads),
 		Archives:   s.folderDTOs(r, u.Name(), st.Archives),
 		OwnCloud:   ownCloudDTO{URL: st.OwnCloudURL, Username: st.OwnCloudUser, PasswordSet: st.OwnCloudPasswordEnc != ""},
@@ -1241,6 +1366,27 @@ func (s *Server) handleAPIPutSettings(w http.ResponseWriter, r *http.Request) {
 		dto.NewSMBLogins = append(dto.NewSMBLogins, s.smbLogin(r, l))
 	}
 	writeJSON(w, http.StatusOK, dto)
+}
+
+type textLayerRequest struct {
+	Enabled *bool `json:"enabled"`
+}
+
+// handleAPIPutTextLayer turns on or off whether scans arriving in the
+// user's inbox get an invisible OCR text layer. It applies from the next
+// document processed; documents already in the inbox are not changed.
+func (s *Server) handleAPIPutTextLayer(w http.ResponseWriter, r *http.Request) {
+	user, u := s.userOf(r)
+	var body textLayerRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Enabled == nil {
+		writeJSONError(w, http.StatusBadRequest, `invalid request body: want {"enabled": true|false}`)
+		return
+	}
+	if err := s.App.DB.SetTextLayer(user, *body.Enabled); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "save setting: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.settingsDTO(r, u))
 }
 
 // handleAPISMBPassword gives one of the user's SMB folders a new password and

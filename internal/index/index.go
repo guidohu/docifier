@@ -58,13 +58,14 @@ type Result struct {
 	Indexed int // files read and embedded (new ones and re-done ones)
 }
 
-// Sync walks the user's archive and indexes every file: files not yet in the
+// Sync walks the user's archive and indexes every PDF in it (other files,
+// such as videos or spreadsheets, are skipped: see storage.IsPDF): files not yet in the
 // catalog, and files already there with only a "path" embedding (see
 // below), are (re-)embedded. Content embeddings — from OCR'd text, via
 // extract.ExtractText — are tried first, since they let the retrieval that
 // grounds filing suggestions compare documents by what they actually say
 // rather than by how they happened to get named. A file that can't be
-// OCR'd (not a PDF, OCR failure, no extractable text) falls back to a
+// OCR'd (OCR failure, no extractable text) falls back to a
 // cheap "structural" embedding derived from its path and filename alone,
 // which still carries some signal since a well-organized archive's paths
 // already encode its taxonomy. A later Sync run will retry any entry still
@@ -201,8 +202,8 @@ func Run(ctx context.Context, db *store.DB, user string, client *ollama.Client, 
 	return res, nil
 }
 
-// Scan lists the files of the archive (relative paths, in walk order), the
-// ones a run would index.
+// Scan lists the PDFs of the archive (relative paths, in walk order), the
+// files a run would index.
 func Scan(ctx context.Context, archive storage.FS) ([]string, error) {
 	files, err := scanFiles(ctx, archive)
 	if err != nil {
@@ -215,7 +216,7 @@ func Scan(ctx context.Context, archive storage.FS) ([]string, error) {
 	return paths, nil
 }
 
-// scannedFile is a file found by the walk.
+// scannedFile is a PDF found by the walk.
 type scannedFile struct {
 	rel     string
 	modTime time.Time
@@ -224,6 +225,9 @@ type scannedFile struct {
 func scanFiles(ctx context.Context, archive storage.FS) ([]scannedFile, error) {
 	var files []scannedFile
 	err := storage.Walk(ctx, archive, "", func(rel string, e storage.Entry) error {
+		if !storage.IsPDF(rel) {
+			return nil
+		}
 		files = append(files, scannedFile{rel: rel, modTime: e.ModTime})
 		return nil
 	})

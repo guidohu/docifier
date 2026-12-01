@@ -23,23 +23,6 @@ func localFS(t *testing.T, dir string) storage.FS {
 	return f
 }
 
-func TestIsPDF(t *testing.T) {
-	cases := map[string]bool{
-		"scan.pdf":  true,
-		"scan.PDF":  true,
-		"scan.PdF":  true,
-		"scan.txt":  false,
-		".scan.pdf": false, // hidden/incomplete-transfer marker files
-		"noext":     false,
-		"a/b/c.pdf": true,
-	}
-	for name, want := range cases {
-		if got := isPDF(name); got != want {
-			t.Errorf("isPDF(%q) = %v, want %v", name, got, want)
-		}
-	}
-}
-
 func TestWaitUntilStableForAlreadyWrittenFile(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "scan.pdf"), []byte("%PDF-1.4 ..."), 0o644); err != nil {

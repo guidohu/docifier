@@ -6,8 +6,9 @@ import AddFolderDialog from '../components/AddFolderDialog.vue'
 import IndexCard from '../components/IndexCard.vue'
 import Icon from '../components/Icon.vue'
 import ProcessingStats from '../components/ProcessingStats.vue'
+import NamingSettings from '../components/NamingSettings.vue'
 import SetupChecklist from '../components/SetupChecklist.vue'
-import { browse, browseArchive, resetSmbPassword, saveSettings } from '../api.js'
+import { browse, browseArchive, resetSmbPassword, saveSettings, saveTextLayer } from '../api.js'
 import { settingsState, applySettings } from '../settingsStore.js'
 import { refreshStatus, statusState } from '../statusStore.js'
 import { confirmDialog, toast } from '../ui.js'
@@ -18,11 +19,12 @@ const router = useRouter()
 const maxFolders = 10
 
 // The page is split into tabs, each saved on its own: the ownCloud
-// connection, the upload (input) folders, the archive folders, and what the
-// server's administrator set — plus Statistics, which only shows how long
-// processing takes. Saving one tab sends the other tabs as they were saved,
-// so unsaved edits elsewhere are neither saved nor lost.
-const tabIds = ['archives', 'inbox', 'owncloud', 'statistics', 'system']
+// connection, the upload (input) folders, the archive folders, how filenames
+// are dated, and what the server's administrator set — plus Statistics,
+// which only shows how long processing takes. Saving one tab sends the other
+// tabs as they were saved, so unsaved edits elsewhere are neither saved nor
+// lost.
+const tabIds = ['archives', 'inbox', 'filenames', 'owncloud', 'statistics', 'system']
 // Earlier names of the tabs, so old links still work.
 const oldTabIds = { uploads: 'inbox', connections: 'owncloud', server: 'system' }
 
@@ -387,6 +389,25 @@ async function save(which, { owncloud } = {}) {
   }
 }
 
+// --- searchable PDFs ---
+
+// Saved on its own, the moment it is switched: it has nothing to do with the
+// folders, so unsaved folder edits stay as they are.
+const savingTextLayer = ref(false)
+const textLayerError = ref('')
+async function setTextLayer(on) {
+  savingTextLayer.value = true
+  textLayerError.value = ''
+  try {
+    applySettings(await saveTextLayer(on))
+    toast(on ? 'New scans will be made searchable.' : 'New scans will be left as they arrive.', { tone: 'success' })
+  } catch (e) {
+    textLayerError.value = e.message || 'Could not save the setting.'
+  } finally {
+    savingTextLayer.value = false
+  }
+}
+
 async function newPassword(r) {
   const ok = await confirmDialog({
     title: `New password for “${r.name || r.path}”?`,
@@ -437,6 +458,7 @@ for (const t of ['connections', 'uploads', 'archives']) loadTab(t)
 const tabs = computed(() => [
   { id: 'archives', label: 'Archives', list: 'archives', count: settingsState.archives.length, required: true },
   { id: 'inbox', label: 'Inbox folders', list: 'uploads', count: settingsState.uploads.length, required: true },
+  { id: 'filenames', label: 'Filenames' },
   { id: 'owncloud', label: 'ownCloud', list: 'connections' },
   { id: 'statistics', label: 'Statistics' },
   { id: 'system', label: 'System' },
@@ -830,6 +852,36 @@ const sec = computed(() => folderSections[tab.value] ?? null)
         </div>
       </form>
 
+      <section v-if="sec.which === 'uploads'" class="card panel">
+        <div class="panel-head">
+          <div>
+            <h2>Searchable PDFs</h2>
+            <p class="intro">
+              A scan is usually just a picture of each page, with no text in it. Docifier reads the text anyway to
+              suggest where a document goes. With this on, it also writes that text into the PDF as an invisible
+              layer, so you can search the file and copy text out of it in any PDF viewer.
+            </p>
+          </div>
+        </div>
+        <div>
+          <label class="toggle">
+            <input
+              type="checkbox"
+              :checked="settingsState.textLayer"
+              :disabled="savingTextLayer"
+              @change="setTextLayer($event.target.checked)"
+            />
+            <span>Make new scans in my inbox searchable</span>
+          </label>
+          <p class="field-hint">
+            Only documents that arrive from now on, and only pages without text of their own: PDFs that already have
+            text are left as they are. The file in your inbox is replaced with the searchable version before it shows
+            up for review. All pages are read, not just the first few, so long documents take longer.
+          </p>
+        </div>
+        <p v-if="textLayerError" class="error-text">{{ textLayerError }}</p>
+      </section>
+
       <AddFolderDialog
         v-if="addingUpload"
         :smb-enabled="settingsState.smbEnabled"
@@ -843,6 +895,9 @@ const sec = computed(() => folderSections[tab.value] ?? null)
         @close="closeAddUpload"
       />
     </template>
+
+    <!-- Filenames: whether and how suggested filenames are dated. -->
+    <NamingSettings v-else-if="tab === 'filenames'" />
 
     <!-- Statistics: where processing time goes. -->
     <ProcessingStats v-else-if="tab === 'statistics'" />
@@ -875,6 +930,26 @@ const sec = computed(() => folderSections[tab.value] ?? null)
 </template>
 
 <style scoped>
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.toggle input {
+  width: 1rem;
+  height: 1rem;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.toggle:has(input:disabled) {
+  cursor: progress;
+}
 
 
 

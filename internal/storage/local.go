@@ -157,6 +157,42 @@ func (l *Local) Write(ctx context.Context, rel string, r io.Reader) error {
 	return nil
 }
 
+func (l *Local) Replace(ctx context.Context, rel string, r io.Reader) error {
+	abs, err := l.resolve(rel)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a file", rel)
+	}
+	// In the same folder, so the rename below stays on one file system and
+	// is atomic.
+	dir := filepath.Dir(abs)
+	tmp, err := os.OpenFile(filepath.Join(dir, replaceTempName(filepath.Base(abs))), os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	_, err = io.Copy(tmp, r)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(name, abs)
+	}
+	if err != nil {
+		os.Remove(name)
+	}
+	return err
+}
+
 func (l *Local) MkdirAll(ctx context.Context, rel string) error {
 	abs, err := l.resolve(rel)
 	if err != nil {

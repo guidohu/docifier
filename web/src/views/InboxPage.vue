@@ -12,7 +12,7 @@ import { settingsState } from '../settingsStore.js'
 import { refreshStatus, setInboxCounts, statusState } from '../statusStore.js'
 import { confirmDialog, toast, ui } from '../ui.js'
 import { ago } from '../time.js'
-import { fetchPending, pendingFileUrl, rejectPending, reprocessAllPending, retryPending, thumbnailUrl, undoAccepted } from '../api.js'
+import { deletePending, deleteRejectedPending, fetchPending, pendingFileUrl, rejectPending, reprocessAllPending, retryPending, thumbnailUrl, undoAccepted } from '../api.js'
 
 const processing = ref([])
 const pending = ref([])
@@ -35,6 +35,7 @@ const stageLabels = {
   catalog: 'Loading your archive',
   analyze: 'Finding the date and summary',
   suggest: 'Suggesting where it goes',
+  textlayer: 'Making the PDF searchable',
 }
 
 // The list in the order it is shown, so ↑/↓ follow what the eye sees.
@@ -192,6 +193,56 @@ function dismiss(item) {
   })
 }
 
+// Deletes a document that shouldn't be filed at all — scanned with the wrong
+// settings, unreadable, a blank page — from the inbox folder, after asking.
+async function remove(item) {
+  const ok = await confirmDialog({
+    title: `Delete ${fileName(item.sourcePath)}?`,
+    message: 'The file is deleted from your inbox folder and removed from this list.',
+    details: ["This can't be undone.", 'To keep the file but not file it, use “Don’t file” instead.'],
+    confirmLabel: 'Delete',
+    danger: true,
+  })
+  if (!ok) return
+  return withBusy(item.id, async () => {
+    try {
+      await deletePending(item.id)
+      selectNextAfter(item.id)
+      await load()
+      toast('Deleted.', { tone: 'info' })
+    } catch (e) {
+      toast(e.message || "Couldn't delete it.", { tone: 'error' })
+    }
+  })
+}
+
+const deletingAll = ref(false)
+async function deleteAllRejected() {
+  const count = rejected.value.length
+  const ok = await confirmDialog({
+    title: `Delete ${count === 1 ? 'the document' : `all ${count} documents`} under “Not filed”?`,
+    message: `${count === 1 ? 'The file is' : 'The files are'} deleted from your inbox folder and removed from this list.`,
+    details: ["This can't be undone.", 'Documents waiting under “To review” are left alone.'],
+    confirmLabel: 'Delete all',
+    danger: true,
+  })
+  if (!ok) return
+  deletingAll.value = true
+  try {
+    const res = await deleteRejectedPending()
+    if (res?.failed) {
+      toast(`${res.failed} couldn't be deleted: ${res.error}`, { tone: 'error' })
+    } else {
+      toast(`Deleted ${res?.deleted ?? count} document${(res?.deleted ?? count) === 1 ? '' : 's'}.`, { tone: 'info' })
+    }
+    await load()
+  } catch (e) {
+    toast(e.message || "Couldn't delete them.", { tone: 'error' })
+  } finally {
+    deletingAll.value = false
+  }
+}
+
 const reprocessingAll = ref(false)
 async function reprocessAll() {
   const count = pending.value.length + errored.value.length
@@ -303,6 +354,15 @@ onUnmounted(() => {
           aria-label="Suggest again for all"
           @click="reprocessAll"
         ><Icon name="refresh" /></button>
+        <button
+          v-if="view === 'rejected' && rejected.length > 0"
+          type="button"
+          class="btn btn-ghost btn-sm btn-icon btn-danger-ghost"
+          :disabled="deletingAll"
+          title="Delete every document under “Not filed”"
+          aria-label="Delete all not filed"
+          @click="deleteAllRejected"
+        ><Icon name="trash" /></button>
       </div>
 
       <div class="banners">
@@ -434,6 +494,7 @@ onUnmounted(() => {
         @accepted="onAccepted"
         @rejected="onRejected"
         @reprocess="load"
+        @delete="remove"
       />
 
       <div v-else-if="selected.kind === 'processing'" class="state-view">
@@ -464,6 +525,9 @@ onUnmounted(() => {
             <Icon name="refresh" /> Try again
           </button>
           <button type="button" class="btn" :disabled="busyIds.has(selected.id)" @click="dismiss(selected)">Don't file</button>
+          <button type="button" class="btn btn-danger-ghost" :disabled="busyIds.has(selected.id)" @click="remove(selected)">
+            <Icon name="trash" /> Delete
+          </button>
         </div>
       </div>
 
@@ -478,6 +542,9 @@ onUnmounted(() => {
         <div class="state-actions">
           <button type="button" class="btn btn-primary" :disabled="busyIds.has(selected.id)" @click="retry(selected)">
             <Icon name="undo" /> Review again
+          </button>
+          <button type="button" class="btn btn-danger-ghost" :disabled="busyIds.has(selected.id)" @click="remove(selected)">
+            <Icon name="trash" /> Delete
           </button>
         </div>
       </div>

@@ -124,7 +124,7 @@ func (w *Watcher) runLocal(ctx context.Context, local *storage.Local, handle fun
 			if !ok {
 				return nil
 			}
-			if event.Op&(fsnotify.Create|fsnotify.Write) == 0 || !isPDF(event.Name) {
+			if event.Op&(fsnotify.Create|fsnotify.Write) == 0 || !storage.IsPDF(event.Name) {
 				continue
 			}
 			rel, err := filepath.Rel(local.Root(), event.Name)
@@ -153,7 +153,7 @@ func (w *Watcher) scan(ctx context.Context, handle func(rel string)) {
 		return
 	}
 	for _, e := range entries {
-		if e.IsDir || !isPDF(e.Name) {
+		if e.IsDir || !storage.IsPDF(e.Name) {
 			continue
 		}
 		w.dispatch(ctx, e.Name, handle)
@@ -214,11 +214,4 @@ func waitUntilStable(ctx context.Context, f storage.FS, rel string) bool {
 		}
 	}
 	return haveLast && last.Size > 0
-}
-
-func isPDF(name string) bool {
-	if storage.IsHidden(filepath.Base(name)) {
-		return false
-	}
-	return strings.EqualFold(filepath.Ext(name), ".pdf")
 }

@@ -19,7 +19,7 @@ const props = defineProps({
 })
 
 // accepted: { id, dir, filename } once the server has moved the file.
-const emit = defineEmits(['accepted', 'rejected', 'reprocess'])
+const emit = defineEmits(['accepted', 'rejected', 'reprocess', 'delete'])
 
 // --- destination folder ---
 
@@ -544,6 +544,13 @@ defineExpose({ accept })
         title="Leave it in your inbox folder without filing it. You can bring it back later."
         @click="reject"
       >Don't file</button>
+      <button
+        type="button"
+        class="btn btn-lg btn-danger-ghost"
+        :disabled="busy"
+        title="Delete the scan from your inbox folder, e.g. if it was scanned with the wrong settings or came out unreadable."
+        @click="emit('delete', item)"
+      ><Icon name="trash" /> Delete</button>
     </div>
 
     <details v-if="prompts.length" class="tech" :open="showTech" @toggle="showTech = $event.target.open">

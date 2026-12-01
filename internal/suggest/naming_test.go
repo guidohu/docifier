@@ -97,8 +97,8 @@ func TestSuggestAssemblesTheFilenameInTheFolderStyle(t *testing.T) {
 		{
 			name: "date prefix YYYYMMDD",
 			neighbors: []store.CatalogEntry{
-				dirEntry("Cloud/_Guido/post", "20250325_Umzugsservice.pdf", []float32{1, 0}),
-				dirEntry("Cloud/_Guido/post", "20140404_Post_Weiterleitung_Kündigung.pdf", []float32{0.9, 0.4}),
+				dirEntry("Cloud/_Alex/post", "20250325_Umzugsservice.pdf", []float32{1, 0}),
+				dirEntry("Cloud/_Alex/post", "20140404_Post_Weiterleitung_Kündigung.pdf", []float32{0.9, 0.4}),
 			},
 			model: `{"name":"Adressänderung","rationale":"r"}`,
 			want:  "20250325_Adressänderung.pdf",
@@ -106,19 +106,19 @@ func TestSuggestAssemblesTheFilenameInTheFolderStyle(t *testing.T) {
 		{
 			name: "top folder uses YYMMDD even though another folder uses YYYYMMDD",
 			neighbors: []store.CatalogEntry{
-				dirEntry("Cloud/_Guido/bank/ubs", "160901_Kontoauszug_Privatkonto.pdf", []float32{1, 0}),
-				dirEntry("Cloud/_Guido/post", "20161115_Post_Weiterleitung_Rechnung_Mahnung.pdf", []float32{0.6, 0.8}),
-				dirEntry("Cloud/_Guido/post", "20140107_Post_Weiterleitung_EZS.pdf", []float32{0.6, 0.8}),
+				dirEntry("Cloud/_Alex/bank/hausbank", "160901_Kontoauszug_Privatkonto.pdf", []float32{1, 0}),
+				dirEntry("Cloud/_Alex/post", "20161115_Post_Weiterleitung_Rechnung_Mahnung.pdf", []float32{0.6, 0.8}),
+				dirEntry("Cloud/_Alex/post", "20140107_Post_Weiterleitung_Bestätigung.pdf", []float32{0.6, 0.8}),
 			},
-			model: `{"name":"Kontoauszug_Guido_Hungerbühler_20160901_30_09_2016","rationale":"r"}`,
-			want:  "250325_Kontoauszug_Guido_Hungerbühler.pdf",
+			model: `{"name":"Kontoauszug_Erika_Müller_20160901_30_09_2016","rationale":"r"}`,
+			want:  "250325_Kontoauszug_Erika_Müller.pdf",
 		},
 	}
 	for _, tt := range tests {
 		var prompt string
 		client := fakeModel(t, tt.model, &prompt)
 		doc := &extract.Document{DocType: "letter", DocDate: "2025-03-25", Dates: []extract.DateCandidate{{Date: "2025-03-25"}}, Summary: "s"}
-		sg, err := Suggest(context.Background(), client, "m", doc, []float32{1, 0}, tt.neighbors, nil, 3, 3, nil)
+		sg, err := Suggest(context.Background(), client, "m", doc, []float32{1, 0}, tt.neighbors, nil, 3, 3, store.NamingPrefs{}, nil)
 		if err != nil {
 			t.Fatalf("%s: %v", tt.name, err)
 		}
@@ -140,7 +140,7 @@ func TestSuggestPromptListsDescriptivePartsOfTheTopFolder(t *testing.T) {
 		dirEntry("post", "20161115_Post_Weiterleitung.pdf", []float32{0.6, 0.8}),
 	}
 	doc := &extract.Document{DocType: "letter", DocDate: "2016-09-30", Summary: "s"}
-	if _, err := Suggest(context.Background(), client, "m", doc, []float32{1, 0}, neighbors, nil, 3, 3, nil); err != nil {
+	if _, err := Suggest(context.Background(), client, "m", doc, []float32{1, 0}, neighbors, nil, 3, 3, store.NamingPrefs{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	section := prompt[strings.Index(prompt, "Descriptive parts"):strings.Index(prompt, "Most similar documents in the whole archive")]
@@ -162,7 +162,7 @@ func TestSuggestOffersAFilenamePerDate(t *testing.T) {
 			{Date: "2025-04-30", Label: "Fälligkeit", Probability: 0.3},
 		},
 	}
-	sg, err := Suggest(context.Background(), client, "m", doc, []float32{1, 0}, neighbors, nil, 3, 3, nil)
+	sg, err := Suggest(context.Background(), client, "m", doc, []float32{1, 0}, neighbors, nil, 3, 3, store.NamingPrefs{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestSuggestWithoutAnyDateFallsBackToTodayWhenTheFolderIsDated(t *testing.T)
 	client := fakeModel(t, `{"name":"Adressänderung","rationale":"r"}`, nil)
 	neighbors := []store.CatalogEntry{dirEntry("post", "20250325_Umzugsservice.pdf", []float32{1, 0})}
 	doc := &extract.Document{DocType: "letter", Summary: "s"}
-	sg, err := Suggest(context.Background(), client, "m", doc, []float32{1, 0}, neighbors, nil, 3, 3, nil)
+	sg, err := Suggest(context.Background(), client, "m", doc, []float32{1, 0}, neighbors, nil, 3, 3, store.NamingPrefs{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func TestSuggestWithoutAnyDateInAnUndatedFolderHasNoPrefix(t *testing.T) {
 	client := fakeModel(t, `{"name":"Adressänderung","rationale":"r"}`, nil)
 	neighbors := []store.CatalogEntry{dirEntry("post", "Umzugsservice.pdf", []float32{1, 0})}
 	doc := &extract.Document{DocType: "letter", Summary: "s"}
-	sg, err := Suggest(context.Background(), client, "m", doc, []float32{1, 0}, neighbors, nil, 3, 3, nil)
+	sg, err := Suggest(context.Background(), client, "m", doc, []float32{1, 0}, neighbors, nil, 3, 3, store.NamingPrefs{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ func TestSuggestPrefixesTheDateWhenOnlyOtherSimilarFilesHaveOne(t *testing.T) {
 		dirEntry("Cloud/post", "20140404_Post_Weiterleitung.pdf", []float32{0.8, 0.6}),
 	}
 	doc := &extract.Document{DocType: "letter", DocDate: "2025-05-06", Dates: []extract.DateCandidate{{Date: "2025-05-06"}}, Summary: "s"}
-	sg, err := Suggest(context.Background(), client, "m", doc, []float32{1, 0}, neighbors, nil, 3, 3, nil)
+	sg, err := Suggest(context.Background(), client, "m", doc, []float32{1, 0}, neighbors, nil, 3, 3, store.NamingPrefs{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

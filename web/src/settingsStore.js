@@ -20,6 +20,9 @@ const empty = () => ({
   models: { ollamaHost: '', ocrHost: '', visionModel: '', embedModel: '' },
   // Whether upload folders can be SMB scanner folders on this server.
   smbEnabled: false,
+  // Whether scans arriving in the inbox get an invisible OCR text layer
+  // written into the file (changed with saveTextLayer, not saveSettings).
+  textLayer: false,
   error: '',
 })
 

@@ -236,6 +236,7 @@ func TestUsersCannotTouchEachOthersItems(t *testing.T) {
 		{"GET", "/thumbnail/" + itoa(id)},
 		{"POST", "/api/pending/" + itoa(id) + "/reject"},
 		{"POST", "/api/pending/" + itoa(id) + "/retry"},
+		{"DELETE", "/api/pending/" + itoa(id)},
 	} {
 		if rec := b.do(tc.method, tc.path, nil); rec.Code != http.StatusNotFound {
 			t.Errorf("bob %s %s: status %d, want 404", tc.method, tc.path, rec.Code)
@@ -630,6 +631,124 @@ func TestHandleAPIReject(t *testing.T) {
 	}
 }
 
+func TestHandleAPIDeletePendingRemovesTheFileAndTheItem(t *testing.T) {
+	e := newEnv(t)
+	c := e.as(alice)
+	db := e.srv.App.DB
+	ready := e.scan("ready.pdf", store.PendingItem{DocType: "invoice"})
+	failed := e.scan("failed.pdf", store.PendingItem{Error: "OCR unreachable"})
+	setAside := e.scan("set-aside.pdf", store.PendingItem{})
+	db.ResolvePending(alice, setAside, "rejected")
+
+	for name, id := range map[string]int64{"ready.pdf": ready, "failed.pdf": failed, "set-aside.pdf": setAside} {
+		if rec := c.do("DELETE", "/api/pending/"+itoa(id), nil); rec.Code != http.StatusNoContent {
+			t.Fatalf("delete %s: status %d, body %s", name, rec.Code, rec.Body.String())
+		}
+		if _, err := os.Stat(filepath.Join(e.uploadDir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s should be gone from the upload folder, stat err = %v", name, err)
+		}
+		if _, err := db.PendingByID(alice, id); err == nil {
+			t.Errorf("%s should be gone from the queue", name)
+		}
+	}
+	if got := c.list(); len(got.Pending)+len(got.Errored)+len(got.Rejected) != 0 {
+		t.Errorf("queue should be empty, got %+v", got)
+	}
+	if rec := c.do("DELETE", "/api/pending/999", nil); rec.Code != http.StatusNotFound {
+		t.Errorf("deleting a missing item: status %d, want 404", rec.Code)
+	}
+}
+
+func TestHandleAPIDeleteRejectedDeletesOnlyTheNotFiledList(t *testing.T) {
+	e := newEnv(t)
+	c := e.as(alice)
+	db := e.srv.App.DB
+	for _, name := range []string{"r1.pdf", "r2.pdf", "gone.pdf"} {
+		db.ResolvePending(alice, e.scan(name, store.PendingItem{}), "rejected")
+	}
+	os.Remove(filepath.Join(e.uploadDir, "gone.pdf"))
+	keep := e.scan("keep.pdf", store.PendingItem{DocType: "invoice"})
+	failed := e.scan("failed.pdf", store.PendingItem{Error: "OCR unreachable"})
+
+	rec := c.do("POST", "/api/pending/delete-rejected", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, body %s", rec.Code, rec.Body.String())
+	}
+	var got deleteRejectedResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Deleted != 3 || got.Failed != 0 {
+		t.Errorf("response = %+v, want 3 deleted, 0 failed", got)
+	}
+	for _, name := range []string{"r1.pdf", "r2.pdf"} {
+		if _, err := os.Stat(filepath.Join(e.uploadDir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s should be deleted, stat err = %v", name, err)
+		}
+	}
+	list := c.list()
+	if len(list.Rejected) != 0 || len(list.Pending) != 1 || len(list.Errored) != 1 {
+		t.Errorf("only the Not filed list should be emptied, got %+v", list)
+	}
+	for name, id := range map[string]int64{"keep.pdf": keep, "failed.pdf": failed} {
+		if _, err := os.Stat(filepath.Join(e.uploadDir, name)); err != nil {
+			t.Errorf("%s must not be touched: %v", name, err)
+		}
+		if _, err := db.PendingByID(alice, id); err != nil {
+			t.Errorf("%s must stay in the queue: %v", name, err)
+		}
+	}
+}
+
+func TestHandleAPIDeleteRejectedLeavesOtherUsersAlone(t *testing.T) {
+	e := newEnv(t)
+	id := e.scan("a.pdf", store.PendingItem{})
+	e.srv.App.DB.ResolvePending(alice, id, "rejected")
+	// Bob has no folders set up, so the request can't touch anything.
+	e.as(bob).do("POST", "/api/pending/delete-rejected", nil)
+	if got := e.as(alice).list(); len(got.Rejected) != 1 {
+		t.Errorf("alice's Not filed list changed: %+v", got)
+	}
+	if _, err := os.Stat(filepath.Join(e.uploadDir, "a.pdf")); err != nil {
+		t.Errorf("alice's file was touched: %v", err)
+	}
+}
+
+func TestHandleAPIDeletePendingWhenTheFileIsAlreadyGone(t *testing.T) {
+	e := newEnv(t)
+	id := e.scan("a.pdf", store.PendingItem{})
+	os.Remove(filepath.Join(e.uploadDir, "a.pdf"))
+	if rec := e.as(alice).do("DELETE", "/api/pending/"+itoa(id), nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("status %d, body %s", rec.Code, rec.Body.String())
+	}
+	if _, err := e.srv.App.DB.PendingByID(alice, id); err == nil {
+		t.Error("the item should be gone from the queue")
+	}
+}
+
+func TestHandleAPIDeletePendingRefusesItemsBeingReadOrFiled(t *testing.T) {
+	e := newEnv(t)
+	c := e.as(alice)
+	db := e.srv.App.DB
+
+	busy := e.scan("busy.pdf", store.PendingItem{})
+	db.MarkProcessing(alice, "busy.pdf")
+	filed := e.scan("filed.pdf", store.PendingItem{})
+	db.MarkAccepted(alice, filed, "Invoices/filed.pdf", 0)
+
+	for name, id := range map[string]int64{"busy.pdf": busy, "filed.pdf": filed} {
+		if rec := c.do("DELETE", "/api/pending/"+itoa(id), nil); rec.Code != http.StatusConflict {
+			t.Errorf("delete %s: status %d, want 409", name, rec.Code)
+		}
+		if _, err := os.Stat(filepath.Join(e.uploadDir, name)); err != nil {
+			t.Errorf("%s must not be touched: %v", name, err)
+		}
+		if _, err := db.PendingByID(alice, id); err != nil {
+			t.Errorf("%s must stay in the queue: %v", name, err)
+		}
+	}
+}
+
 type processed struct{ user, rel string }
 
 func recordHandler(srv *Server) chan processed {
@@ -829,9 +948,10 @@ func TestArchiveScanShowsHowManyDocumentsAreNotIndexed(t *testing.T) {
 		}
 	}
 	waitIdle()
-	os.WriteFile(filepath.Join(e.archiveDir, "a.txt"), []byte("a"), 0o644)
-	os.WriteFile(filepath.Join(e.archiveDir, "b.txt"), []byte("b"), 0o644)
-	e.srv.App.DB.InsertCatalogEntry(alice, store.CatalogEntry{Path: "a.txt", Dir: ".", Filename: "a.txt", EmbeddingSource: "content"})
+	os.WriteFile(filepath.Join(e.archiveDir, "a.pdf"), []byte("a"), 0o644)
+	os.WriteFile(filepath.Join(e.archiveDir, "b.pdf"), []byte("b"), 0o644)
+	os.WriteFile(filepath.Join(e.archiveDir, "notes.txt"), []byte("c"), 0o644) // not a PDF: not counted
+	e.srv.App.DB.InsertCatalogEntry(alice, store.CatalogEntry{Path: "a.pdf", Dir: ".", Filename: "a.pdf", EmbeddingSource: "content"})
 
 	if rec := c.do("POST", "/api/archive/scan", nil); rec.Code != 200 {
 		t.Fatalf("scan = %d, body = %s", rec.Code, rec.Body.String())
@@ -1040,6 +1160,41 @@ func TestArchiveBrowseAndStatsShowHowLongProcessingTook(t *testing.T) {
 	}
 	if tot, _ := db.ProcessingTotalsOf(bob, store.StatsIndex); tot.Files != 1 {
 		t.Error("clearing alice's statistics cleared bob's")
+	}
+}
+
+func TestStatsShowHowOftenSuggestionsWereKept(t *testing.T) {
+	e := newEnv(t)
+	c := e.as(alice)
+	quality := func() store.SuggestionQuality {
+		t.Helper()
+		var stats statsResponse
+		if err := json.Unmarshal(c.get("/api/stats").Body.Bytes(), &stats); err != nil {
+			t.Fatal(err)
+		}
+		return stats.Quality
+	}
+
+	kept := e.scan("kept.pdf", store.PendingItem{SuggestedDir: "Bills", SuggestedFilename: "Invoice.pdf"})
+	moved := e.scan("moved.pdf", store.PendingItem{SuggestedDir: "Bills", SuggestedFilename: "Letter.pdf"})
+	if rec := c.do("POST", "/api/pending/"+itoa(kept)+"/accept", acceptRequest{Dir: "Bills", Filename: "Invoice.pdf"}); rec.Code != http.StatusNoContent {
+		t.Fatalf("accept: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := c.do("POST", "/api/pending/"+itoa(moved)+"/accept", acceptRequest{Dir: "Tax", Filename: "Letter.pdf"}); rec.Code != http.StatusNoContent {
+		t.Fatalf("accept: %d %s", rec.Code, rec.Body.String())
+	}
+	q := quality()
+	if q.QualityCounts != (store.QualityCounts{Decisions: 2, FolderKept: 1, FilenameKept: 2, BothKept: 1}) || len(q.Months) != 1 {
+		t.Errorf("quality = %+v", q)
+	}
+
+	// Clearing the timings keeps the decisions; undoing a filing takes it out.
+	c.do("DELETE", "/api/stats", nil)
+	if rec := c.do("POST", "/api/pending/"+itoa(moved)+"/undo", nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("undo: %d %s", rec.Code, rec.Body.String())
+	}
+	if q := quality(); q.QualityCounts != (store.QualityCounts{Decisions: 1, FolderKept: 1, FilenameKept: 1, BothKept: 1}) {
+		t.Errorf("after undo = %+v", q.QualityCounts)
 	}
 }
 

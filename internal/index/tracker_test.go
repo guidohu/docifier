@@ -96,11 +96,11 @@ func plainFiles(t *testing.T, dir string, names ...string) {
 func TestScanCountsWhatIsIndexed(t *testing.T) {
 	db := openTestDB(t)
 	root := t.TempDir()
-	plainFiles(t, root, "a.txt", "b.txt", "c.txt")
-	db.InsertCatalogEntry(alice, store.CatalogEntry{Path: "a.txt", Dir: ".", Filename: "a.txt", EmbeddingSource: "content"})
-	db.InsertCatalogEntry(alice, store.CatalogEntry{Path: "b.txt", Dir: ".", Filename: "b.txt", EmbeddingSource: "path"})
+	plainFiles(t, root, "a.pdf", "b.pdf", "c.pdf")
+	db.InsertCatalogEntry(alice, store.CatalogEntry{Path: "a.pdf", Dir: ".", Filename: "a.pdf", EmbeddingSource: "content"})
+	db.InsertCatalogEntry(alice, store.CatalogEntry{Path: "b.pdf", Dir: ".", Filename: "b.pdf", EmbeddingSource: "path"})
 	// A file that has since been deleted from the archive is not counted.
-	db.InsertCatalogEntry(alice, store.CatalogEntry{Path: "gone.txt", Dir: ".", Filename: "gone.txt", EmbeddingSource: "content"})
+	db.InsertCatalogEntry(alice, store.CatalogEntry{Path: "gone.pdf", Dir: ".", Filename: "gone.pdf", EmbeddingSource: "content"})
 
 	tr := &Tracker{}
 	if c, _ := tr.Coverage(db, alice); c.Scanned {
@@ -128,9 +128,9 @@ func TestMissingOnlyIndexesWhatIsNotThereAndFullRedoesEverything(t *testing.T) {
 	defer embedSrv.Close()
 	db := openTestDB(t)
 	root := t.TempDir()
-	plainFiles(t, root, "a.txt", "b.txt")
-	db.InsertCatalogEntry(alice, store.CatalogEntry{Path: "a.txt", Dir: ".", Filename: "a.txt", EmbeddingSource: "content", ContentText: "old"})
-	db.InsertCatalogEntry(alice, store.CatalogEntry{Path: "gone.txt", Dir: ".", Filename: "gone.txt", EmbeddingSource: "content"})
+	plainFiles(t, root, "a.pdf", "b.pdf")
+	db.InsertCatalogEntry(alice, store.CatalogEntry{Path: "a.pdf", Dir: ".", Filename: "a.pdf", EmbeddingSource: "content", ContentText: "old"})
+	db.InsertCatalogEntry(alice, store.CatalogEntry{Path: "gone.pdf", Dir: ".", Filename: "gone.pdf", EmbeddingSource: "content"})
 	client, ocrClient := ollama.New(embedSrv.URL), ocr.New("http://127.0.0.1:1")
 	run := func(mode Mode) Result {
 		t.Helper()
@@ -142,13 +142,13 @@ func TestMissingOnlyIndexesWhatIsNotThereAndFullRedoesEverything(t *testing.T) {
 	}
 
 	if res := run(Missing); res.Added != 1 || res.Indexed != 1 {
-		t.Errorf("missing: %+v, want only b.txt", res)
+		t.Errorf("missing: %+v, want only b.pdf", res)
 	}
 	if got, _ := db.CatalogCount(alice); got != 3 {
 		t.Errorf("missing must not drop anything, has %d entries", got)
 	}
 
-	// A full run reads both files again (a.txt had text before, but a text
+	// A full run reads both files again (a.pdf had text before, but a text
 	// file yields none now) and forgets the file that is gone.
 	if res := run(Full); res.Added != 0 || res.Indexed != 2 {
 		t.Errorf("full: %+v, want both files redone", res)
@@ -157,7 +157,7 @@ func TestMissingOnlyIndexesWhatIsNotThereAndFullRedoesEverything(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(src) != 2 || src["a.txt"] != "path" || src["gone.txt"] != "" {
+	if len(src) != 2 || src["a.pdf"] != "path" || src["gone.pdf"] != "" {
 		t.Errorf("after full: %v", src)
 	}
 }
@@ -177,7 +177,7 @@ func TestPauseHoldsTheRunUntilResumed(t *testing.T) {
 	defer embedSrv.Close()
 	db := openTestDB(t)
 	root := t.TempDir()
-	plainFiles(t, root, "a.txt", "b.txt", "c.txt")
+	plainFiles(t, root, "a.pdf", "b.pdf", "c.pdf")
 
 	tr := &Tracker{}
 	if !tr.StartMode(Missing, db, alice, ollama.New(embedSrv.URL), ocr.New("http://127.0.0.1:1"), "m", 0, 100, localFS(t, root)) {
@@ -220,13 +220,13 @@ func TestStopEndsAPausedRunAndKeepsWhatWasIndexed(t *testing.T) {
 	defer embedSrv.Close()
 	db := openTestDB(t)
 	root := t.TempDir()
-	plainFiles(t, root, "a.txt", "b.txt")
+	plainFiles(t, root, "a.pdf", "b.pdf")
 
 	tr := &Tracker{}
 	tr.Start(db, alice, ollama.New(embedSrv.URL), ocr.New("http://127.0.0.1:1"), "m", 0, 100, localFS(t, root))
 	<-first
 	cur := tr.Snapshot().Current
-	if cur != "a.txt" && cur != "b.txt" {
+	if cur != "a.pdf" && cur != "b.pdf" {
 		t.Errorf("current file = %q, want one of the archive's files", cur)
 	}
 	// Its steps so far: fetched, no text to read (not a PDF), being embedded.
@@ -272,7 +272,7 @@ func TestStartModePausedListsTheArchiveThenWaits(t *testing.T) {
 	defer embedSrv.Close()
 	db := openTestDB(t)
 	root := t.TempDir()
-	plainFiles(t, root, "a.txt", "b.txt")
+	plainFiles(t, root, "a.pdf", "b.pdf")
 
 	var completed atomic.Int32
 	tr := &Tracker{Completed: func() { completed.Add(1) }}
@@ -304,7 +304,7 @@ func TestStartModePausedListsTheArchiveThenWaits(t *testing.T) {
 func TestCompletedIsNotCalledForAStoppedRun(t *testing.T) {
 	db := openTestDB(t)
 	root := t.TempDir()
-	plainFiles(t, root, "a.txt")
+	plainFiles(t, root, "a.pdf")
 	var completed atomic.Int32
 	tr := &Tracker{Completed: func() { completed.Add(1) }}
 	tr.StartModePaused(Missing, db, alice, ollama.New("http://127.0.0.1:1"), ocr.New("http://127.0.0.1:1"), "m", 0, 100, localFS(t, root))

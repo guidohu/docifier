@@ -501,7 +501,7 @@ type filenameResponse struct {
 // is called with the number of tokens generated so far, plus the response
 // text accumulated up to that point, as the model call streams its
 // response.
-func Suggest(ctx context.Context, client *ollama.Client, model string, doc *extract.Document, docEmbedding []float32, neighbors []store.CatalogEntry, corrections []store.Correction, topKCorrections, maxCandidates int, onProgress func(tokens int, textSoFar string)) (*Suggestion, error) {
+func Suggest(ctx context.Context, client *ollama.Client, model string, doc *extract.Document, docEmbedding []float32, neighbors []store.CatalogEntry, corrections []store.Correction, topKCorrections, maxCandidates int, naming store.NamingPrefs, onProgress func(tokens int, textSoFar string)) (*Suggestion, error) {
 	candidates := CandidateDirs(neighbors, docEmbedding, corrections, topKCorrections, maxCandidates)
 	neighborInfos := NeighborInfos(neighbors, docEmbedding, 0)
 
@@ -519,6 +519,16 @@ func Suggest(ctx context.Context, client *ollama.Client, model string, doc *extr
 		if s.SuggestedDir != "" {
 			s.Candidates = []DirCandidate{{Dir: s.SuggestedDir}}
 		}
+		// Nothing in the archive to follow: the model's filename stands,
+		// unless the user wants filenames always or never dated.
+		if naming.Mode() != store.DateAuto {
+			style := namingStyle{}.withPrefs(naming)
+			s.DateOptions = style.dateOptions(s.SuggestedFilename, doc.Dates)
+			s.SuggestedFilename = style.buildFilename(s.SuggestedFilename, "")
+			if len(s.DateOptions) > 0 {
+				s.SuggestedFilename = s.DateOptions[0].Filename
+			}
+		}
 		s.Prompt = exchangePrompt("Folder and filename (archive is empty)", model, prompt, ex, nil)
 		return &s, nil
 	}
@@ -529,7 +539,7 @@ func Suggest(ctx context.Context, client *ollama.Client, model string, doc *extr
 		fmt.Fprintf(&similar, "- %s (similarity %.2f)\n", n.Path, n.Score)
 	}
 
-	style := detectNamingStyle(styleExamples(top), neighborBasenames(neighborInfos))
+	style := detectNamingStyle(styleExamples(top), neighborBasenames(neighborInfos)).withPrefs(naming)
 	var bits strings.Builder
 	for _, name := range style.NameBits {
 		fmt.Fprintf(&bits, "- %s\n", name)

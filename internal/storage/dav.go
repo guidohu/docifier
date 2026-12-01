@@ -395,6 +395,49 @@ func (d *DAV) Rename(ctx context.Context, from, to string) error {
 	return statusError(resp, "move "+from)
 }
 
+// Replace uploads the new contents under a hidden name next to the file and
+// then moves them over it on the server (MOVE with Overwrite), so a sync
+// client or another reader never sees a half-uploaded file. ownCloud keeps
+// the replaced contents as an earlier version of the file.
+func (d *DAV) Replace(ctx context.Context, rel string, r io.Reader) error {
+	rel, err := Clean(rel)
+	if err != nil {
+		return err
+	}
+	if e, err := d.Stat(ctx, rel); err != nil {
+		return err
+	} else if e.IsDir {
+		return fmt.Errorf("%s is not a file", rel)
+	}
+	tmpRel := path.Join(path.Dir(rel), replaceTempName(path.Base(rel)))
+	if err := d.Write(ctx, tmpRel, r); err != nil {
+		return err
+	}
+	src, err := d.urlFor(tmpRel, false)
+	if err != nil {
+		d.Remove(ctx, tmpRel)
+		return err
+	}
+	dst, err := d.urlFor(rel, false)
+	if err != nil {
+		d.Remove(ctx, tmpRel)
+		return err
+	}
+	resp, err := d.do(ctx, "MOVE", src, map[string]string{"Destination": dst.String(), "Overwrite": "T"}, nil, 0)
+	if err != nil {
+		d.Remove(context.WithoutCancel(ctx), tmpRel)
+		return err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusCreated, http.StatusNoContent, http.StatusOK:
+		return nil
+	}
+	err = statusError(resp, "replace "+rel)
+	d.Remove(context.WithoutCancel(ctx), tmpRel)
+	return err
+}
+
 // serve streams a file to a browser, passing Range requests through so a
 // PDF viewer can jump around without downloading the whole file first.
 func (d *DAV) serve(w http.ResponseWriter, r *http.Request, rel, contentDisposition string) {

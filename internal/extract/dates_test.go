@@ -19,8 +19,8 @@ func TestFindDatesRecognizesCommonLetterFormats(t *testing.T) {
 		text string
 		want string
 	}{
-		{"german long", "Bern, 25. März 2025", "2025-03-25"},
-		{"german without umlaut (OCR)", "Bern, den 25. Marz 2025", "2025-03-25"},
+		{"german long", "Musterstadt, 25. März 2025", "2025-03-25"},
+		{"german without umlaut (OCR)", "Musterstadt, den 25. Marz 2025", "2025-03-25"},
 		{"german ae", "25. Maerz 2025", "2025-03-25"},
 		{"german upper case", "25. MÄRZ 2025", "2025-03-25"},
 		{"german abbreviated", "25. Okt. 2025", "2025-10-25"},
@@ -75,12 +75,12 @@ func TestFindDatesAmbiguousNumericIsDayFirstUnlessImpossible(t *testing.T) {
 // The reported case: several dates on a letter, in order of appearance, each
 // once, with the text around it.
 func TestFindDatesReturnsDistinctDatesInOrderWithContext(t *testing.T) {
-	text := "Bern, 25. März 2025\nBetreff: Adressänderung\nBitte bis zum 28. April 2025 antworten.\nBestätigung vom 25.03.2025."
+	text := "Musterstadt, 25. März 2025\nBetreff: Adressänderung\nBitte bis zum 28. April 2025 antworten.\nBestätigung vom 25.03.2025."
 	got := FindDates(text)
 	if len(got) != 2 || got[0].Date != "2025-03-25" || got[1].Date != "2025-04-28" {
 		t.Fatalf("got %+v", got)
 	}
-	if !strings.Contains(got[0].Context, "Bern, 25. März 2025") || !strings.Contains(got[1].Context, "bis zum 28. April 2025 antworten") {
+	if !strings.Contains(got[0].Context, "Musterstadt, 25. März 2025") || !strings.Contains(got[1].Context, "bis zum 28. April 2025 antworten") {
 		t.Errorf("unexpected context: %+v", got)
 	}
 	if strings.Contains(got[1].Context, "\n") {
@@ -124,7 +124,7 @@ func TestFindDatesContextKeepsOriginalAccents(t *testing.T) {
 }
 
 func TestFindDatesCountsOccurrences(t *testing.T) {
-	got := FindDates("Bern, 25. März 2025 ... Zeitraum 25.03.2025 - 31.03.2025 ... Bern, 25.03.2025")
+	got := FindDates("Musterstadt, 25. März 2025 ... Zeitraum 25.03.2025 - 31.03.2025 ... Musterstadt, 25.03.2025")
 	if len(got) != 2 || got[0].Date != "2025-03-25" || got[0].Count != 3 || got[1].Date != "2025-03-31" || got[1].Count != 1 {
 		t.Errorf("got %+v", got)
 	}

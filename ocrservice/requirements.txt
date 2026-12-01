@@ -8,3 +8,6 @@ requests
 # yet support transformers 5.x's config attribute changes (AttributeError:
 # 'SuryaDecoderConfig' object has no attribute 'pad_token_id').
 transformers<5.0
+# Adding an invisible text layer to scanned PDFs (textlayer.py).
+pikepdf>=9
+fonttools>=4.40

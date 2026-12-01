@@ -61,8 +61,10 @@ ownCloud and scanner shares (SMB) are set up in the app instead.
   likely each is, the naming pattern followed). **Will be filed as** shows
   the exact result. **Accept** (<kbd>⌘/Ctrl</kbd>+<kbd>Enter</kbd>) files it
   and moves on to the next; a message offers **Undo**. **Don't file** leaves
-  it in your inbox folder, listed under *Not filed*. <kbd>↑</kbd>/<kbd>↓</kbd>
-  move through the list.
+  it in your inbox folder, listed under *Not filed*. **Delete** removes a
+  scan that went wrong (wrong settings, unreadable) from your inbox folder
+  for good, after asking; the trash button on the *Not filed* list deletes
+  all of them in one go. <kbd>↑</kbd>/<kbd>↓</kbd> move through the list.
 - **Archive** — how much of your archive Docifier has read (the *search
   index*), with **Check for changes** after you've added or moved files
   outside Docifier, and a browser for your archive. **Recently filed** lists
@@ -87,7 +89,8 @@ ownCloud and scanner shares (SMB) are set up in the app instead.
    folder.
 2. Its text is read: the PDF's own text layer if it has a real one,
    otherwise each page is rendered and read by a dedicated OCR sidecar
-   (**Surya**, see `/ocrservice`).
+   (**Surya**, see `/ocrservice`). Users who turn on *Searchable PDFs* also
+   get that text written back into the scan (see below).
 3. The text is embedded (default: **embeddinggemma**, long documents are
    cropped to fit the model's context) and compared against an index of
    your existing archive to retrieve the most similar already-filed
@@ -137,6 +140,41 @@ on to follow a date convention:
   is written in that layout. If no date was found in the document, today's
   date is offered, so a file in a dated folder still gets its prefix.
 - **No date** is always an option, and the filename can be edited freely.
+- Under **Settings › Filenames** each user chooses whether filenames start
+  with the date: **Auto** (the default — only when the folder's files do, as
+  above), **Always** (also in undated folders) or **Never**, and in which
+  format (`YYYY-MM-DD`, `YYYYMMDD`, `YYMMDD`, … or *as in the folder*, which
+  falls back to `YYYY-MM-DD` for Always in an undated folder). A chosen format
+  always puts the date first. The setting applies to documents processed
+  after saving; **Suggest again** applies it to one already in the Inbox.
+
+## Searchable PDFs
+
+Scans usually contain only a picture of each page. Docifier reads the text
+anyway, so it can write it back into the file as an invisible text layer:
+the PDF then looks exactly the same, but can be searched, and its text
+selected and copied, in any PDF viewer. Each user turns this on for
+themselves under **Settings › Inbox folders › Searchable PDFs** (off by
+default).
+
+- Only documents that arrive in the inbox after it is turned on. Files
+  already in the archive, or already waiting in the inbox, are not changed.
+- Only pages without text of their own get a layer, so PDFs that already
+  have text are left as they are. Encrypted and digitally signed PDFs are
+  never changed (that would break the signature).
+- Every page is read, not just the first `-max-pages` used for the
+  suggestion, so long scans take longer to show up in the Inbox.
+- The file in the inbox is replaced in one step, before the document shows
+  up for review: the new version is written next to it under a hidden name
+  and then moved over it, so nothing ever sees a half-written file. In
+  ownCloud the original stays available as an earlier version of the file.
+  If the file changed while it was being read, it is left alone.
+- If writing the layer fails, the document is still suggested as usual and
+  the file is left as it was (`docker compose logs docifier` says why).
+
+The layer is written by the OCR sidecar (`/pdf/text-layer`, see
+`ocrservice/textlayer.py`), the same way Tesseract and OCRmyPDF do it; the
+scanned images are not re-encoded.
 
 ## Users and logging in
 
@@ -216,8 +254,9 @@ checklist**: first the archive, then the inbox folder (both later under
 
    A folder added in the dialog is saved straight away.
 2. **Archives** — each one a folder with already filed, organized documents,
-   for example a *Family* and a *Work* archive. Docifier **indexes** them and
-   **files** accepted documents into them. *Add an archive* opens a dialog: on
+   for example a *Family* and a *Work* archive. Docifier **indexes** the PDFs
+   in them (other files, such as photos, videos or spreadsheets, are left
+   out) and **files** accepted documents into them. *Add an archive* opens a dialog: on
    the server or in ownCloud, the archive's top folder, and its **name**. An
    archive is added, renamed (*Rename*) or removed straight away; removing one
    never touches its files.
@@ -526,7 +565,7 @@ DOCIFIER_USERS='alice:<that hash>' ./docifier -ocr-host http://localhost:8000
 
 Then open `http://localhost:8787`, log in, and the setup wizard asks for your
 folders. Once the archive folder is known, docifier crawls it once to build
-the retrieval index (one embedding call per existing file — with a large
+the retrieval index (one embedding call per existing PDF — with a large
 archive this can take a while in the background, but it's a one-time cost;
 subsequent runs/re-scans only index new files). Indexing goes breadth
 first: the newest document of every folder is read before any folder's
@@ -559,7 +598,7 @@ in another for hot-reloading UI development against the real API.
 | `-vision-model` | `qwen2.5:1.5b` | Text model used for date rating, summaries and filenames (the name is historical; no vision needed) |
 | `-embed-model` | `embeddinggemma` | Model used for retrieval embeddings |
 | `-http-addr` | `:8787` | Web UI address |
-| `-max-pages` | `3` | Pages per document that are read (rendered and OCR'd) |
+| `-max-pages` | `3` | Pages per document that are read (rendered and OCR'd) for the suggestion; with *Searchable PDFs* on, the rest are OCR'd too, for the text layer only |
 | `-render-dpi` | `150` | DPI used when rendering pages to images |
 | `-top-k` | `8` | Similar archived documents retrieved as grounding |
 | `-top-k-corrections` | `3` | Similar past corrections included as few-shot examples |

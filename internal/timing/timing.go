@@ -9,7 +9,8 @@ import (
 )
 
 // The steps a document goes through. Archive indexing uses Fetch, Render,
-// OCR, Embed and Save; the review queue adds Retrieve, Analyze and Suggest.
+// OCR, Embed and Save; the review queue adds Retrieve, Analyze and Suggest,
+// and TextLayer for a user who has docifier make scans searchable.
 const (
 	Fetch    = "fetch"    // get the file (a download for ownCloud)
 	Render   = "render"   // render pages and read their text layer
@@ -19,6 +20,9 @@ const (
 	Retrieve = "retrieve" // load the catalog, find similar documents
 	Analyze  = "analyze"  // language model: dates and summary
 	Suggest  = "suggest"  // language model: filename (and folder)
+	// TextLayer is making a scan searchable: reading the pages past the
+	// first few and adding the invisible text layer to the file.
+	TextLayer = "textlayer"
 )
 
 // Step is the time spent in one step.

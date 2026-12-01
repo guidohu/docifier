@@ -43,6 +43,42 @@ func Extract(path string, dpi float64, maxPages int) ([]Page, error) {
 	return pages, nil
 }
 
+// Texts returns the embedded text layer of each page from (0-based) to the
+// last, without rendering anything: a quick way to find the pages that have
+// no text of their own.
+func Texts(path string, from int) ([]string, error) {
+	doc, err := fitz.New(path)
+	if err != nil {
+		return nil, fmt.Errorf("open pdf: %w", err)
+	}
+	defer doc.Close()
+	var texts []string
+	for i := max(from, 0); i < doc.NumPage(); i++ {
+		text, _ := doc.Text(i) // best effort; empty for scanned pages
+		texts = append(texts, text)
+	}
+	return texts, nil
+}
+
+// Render renders the given pages (0-based numbers) to PNG images at the
+// given DPI, in that order.
+func Render(path string, dpi float64, pages []int) ([][]byte, error) {
+	doc, err := fitz.New(path)
+	if err != nil {
+		return nil, fmt.Errorf("open pdf: %w", err)
+	}
+	defer doc.Close()
+	pngs := make([][]byte, 0, len(pages))
+	for _, i := range pages {
+		png, err := doc.ImagePNG(i, dpi)
+		if err != nil {
+			return nil, fmt.Errorf("render page %d: %w", i, err)
+		}
+		pngs = append(pngs, png)
+	}
+	return pngs, nil
+}
+
 // PageCount returns the total number of pages in the PDF without rendering.
 func PageCount(path string) (int, error) {
 	doc, err := fitz.New(path)

@@ -3,10 +3,12 @@ package ocr
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRecognizeReturnsText(t *testing.T) {
@@ -41,16 +43,111 @@ func TestRecognizeReturnsText(t *testing.T) {
 }
 
 func TestRecognizeHTTPErrorStatus(t *testing.T) {
+	requests := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		w.Write([]byte("models still loading"))
+		requests++
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write([]byte("page too large"))
 	}))
 	defer srv.Close()
 
 	c := New(srv.URL)
 	_, err := c.Recognize(context.Background(), []byte{1, 2, 3})
-	if err == nil || !strings.Contains(err.Error(), "models still loading") {
+	if err == nil || !strings.Contains(err.Error(), "page too large") {
 		t.Fatalf("expected error to surface the server's error body, got: %v", err)
+	}
+	if requests != 1 {
+		t.Errorf("a 500 is about the pages, not to be retried; got %d requests", requests)
+	}
+}
+
+func quickRetries(c *Client) *Client {
+	c.WaitFor, c.RetryEvery = 2*time.Second, 10*time.Millisecond
+	return c
+}
+
+func TestRecognizeWaitsWhileServiceUnavailable(t *testing.T) {
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if requests < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			w.Write([]byte(`{"detail":"the xpu stopped working; the OCR service is restarting"}`))
+			return
+		}
+		w.Write([]byte(`{"text":"back again"}`))
+	}))
+	defer srv.Close()
+
+	got, err := quickRetries(New(srv.URL)).Recognize(context.Background(), []byte{1, 2, 3})
+	if err != nil || got != "back again" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	if requests != 3 {
+		t.Errorf("got %d requests, want 3", requests)
+	}
+}
+
+func TestRecognizeWaitsWhileServiceDown(t *testing.T) {
+	// A port that refuses connections until the "restarted" server
+	// listens on it.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"text":"back again"}`))
+	}))
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		srv.Listener = l
+		srv.Start()
+	}()
+	defer func() { time.Sleep(150 * time.Millisecond); srv.Close() }()
+
+	got, err := quickRetries(New("http://"+addr)).Recognize(context.Background(), []byte{1, 2, 3})
+	if err != nil || got != "back again" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+func TestRecognizeGivesUpOnUnavailableService(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte(`{"detail":"models still loading"}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL)
+	c.WaitFor, c.RetryEvery = 50*time.Millisecond, 10*time.Millisecond
+	_, err := c.Recognize(context.Background(), []byte{1, 2, 3})
+	if err == nil || !strings.Contains(err.Error(), "models still loading") {
+		t.Fatalf("expected the last error once the wait is over, got: %v", err)
+	}
+}
+
+func TestRecognizeStopsWaitingWhenCancelled(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := New(srv.URL).Recognize(ctx, []byte{1, 2, 3})
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Errorf("kept waiting after the context ended: %s", time.Since(start))
 	}
 }
 

@@ -1,5 +1,6 @@
 <script setup>
-// Settings → Statistics: where processing time goes, step by step, for
+// Settings → Statistics: how often suggestions were kept (see
+// SuggestionQuality.vue), then where processing time goes, step by step, for
 // indexing the archive and for new documents in the review queue. Each file
 // counts with its latest run; files processed before docifier recorded
 // timings are not in it. Refreshes itself while it is shown.
@@ -8,6 +9,7 @@ import { clearStats, fetchStats } from '../api.js'
 import { formatDuration } from '../processingSteps.js'
 import { formatDateTime } from '../time.js'
 import StepDonut from './StepDonut.vue'
+import SuggestionQuality from './SuggestionQuality.vue'
 
 const stats = ref(null)
 const error = ref('')
@@ -86,6 +88,8 @@ const anything = computed(() => sections.value.some((s) => s.totals.files > 0))
     <p v-if="error" class="stats-error">{{ error }}</p>
     <div v-if="!stats && !error" class="card skeleton" />
 
+    <SuggestionQuality v-if="stats?.quality" :quality="stats.quality" />
+
     <section v-for="s in sections" :key="s.key" class="card panel">
       <div>
         <h2>{{ s.title }}</h2>
@@ -106,12 +110,12 @@ const anything = computed(() => sections.value.some((s) => s.totals.files > 0))
     </section>
 
     <div v-if="anything" class="clear-row">
-      <p class="note">Each file counts once, with its latest run.</p>
+      <p class="note">Timings: each file counts once, with its latest run.</p>
       <template v-if="!confirmClear">
-        <button type="button" class="btn btn-sm" @click="confirmClear = true">Clear statistics</button>
+        <button type="button" class="btn btn-sm" @click="confirmClear = true">Clear timings</button>
       </template>
       <template v-else>
-        <span class="confirm">Forget all timings and start counting again?</span>
+        <span class="confirm">Forget all timings and start counting again? Suggestion quality stays.</span>
         <button type="button" class="btn btn-sm btn-primary" :disabled="clearing" @click="clear">Clear</button>
         <button type="button" class="btn btn-sm" @click="confirmClear = false">Cancel</button>
       </template>

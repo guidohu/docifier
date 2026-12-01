@@ -40,6 +40,7 @@
   --step-6: #008a17;
   --step-7: #6a4ce2;
   --step-8: #ec4647;
+  --step-9: #8d6e63;
   --step-other: #9aa1ac;
 
   --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, Roboto, 'Helvetica Neue', sans-serif;
@@ -92,6 +93,7 @@
     --step-6: #0aac23;
     --step-7: #9887ef;
     --step-8: #eb6263;
+    --step-9: #b09084;
     --step-other: #6b7280;
 
     color-scheme: dark;

@@ -26,6 +26,7 @@ The panel:
 | Read what's not indexed | **Index N new documents** | Index missing documents |
 | Read everything again | **Rebuild index** | Full re-index |
 | Decline a suggestion | **Don't file** (list: *Not filed*) | Reject / Rejected |
+| Throw away a bad scan | **Delete** (asks first; deletes the file from the inbox folder) | Remove / Discard |
 | Run the pipeline again | **Suggest again** | Reprocess |
 | Undo a filing | **Undo** (toast) / **Send back to Inbox** | Undo / Send back to review |
 | Product name in prose | **Docifier** | docifier / Docifier |

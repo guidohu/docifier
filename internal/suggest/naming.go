@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"docifier/internal/extract"
+	"docifier/internal/store"
 )
 
 // A filename's date layout is something the archive already decides —
@@ -103,6 +104,9 @@ type namingStyle struct {
 	Date     datePattern
 	HasDate  bool
 	NameBits []string // the descriptive part of each example, in order
+	// NoDate is set when the user wants no date in filenames: any date the
+	// model wrote into the name is removed too.
+	NoDate bool
 }
 
 // detectNamingStyle works out the date layout the archive uses for files
@@ -184,6 +188,54 @@ func detectNamingStyle(primary, fallback []string) namingStyle {
 	return st
 }
 
+// goLayouts are the Go time layouts of store.DateFormats.
+var goLayouts = map[string]string{
+	"YYYY-MM-DD": "2006-01-02",
+	"YYYYMMDD":   "20060102",
+	"YYMMDD":     "060102",
+	"YYYY_MM_DD": "2006_01_02",
+	"YYYY.MM.DD": "2006.01.02",
+	"DD.MM.YYYY": "02.01.2006",
+	"DD-MM-YYYY": "02-01-2006",
+	"DD_MM_YYYY": "02_01_2006",
+}
+
+// defaultDate is how a filename is dated when the user always wants a date
+// in the folder's format but the folder has none to follow.
+var defaultDate = datePattern{Layout: "2006-01-02", Prefix: true, Sep: "_"}
+
+// withPrefs adjusts the folder's naming style to the user's preferences:
+//   - Never: no date, and dates the model wrote into the name are removed.
+//   - Auto: dated only when the folder is (as detected).
+//   - Always: dated even when the folder isn't.
+//
+// A chosen format puts the date first in that spelling; without one the
+// folder's own layout and position are kept (YYYY-MM-DD first when the
+// folder has none). A folder whose files start with their date keeps its
+// separator either way.
+func (st namingStyle) withPrefs(p store.NamingPrefs) namingStyle {
+	switch p.Mode() {
+	case store.DateNever:
+		st.HasDate, st.Date, st.NoDate = false, datePattern{}, true
+		return st
+	case store.DateAlways:
+		if !st.HasDate {
+			st.HasDate, st.Date = true, defaultDate
+		}
+	}
+	if !st.HasDate {
+		return st
+	}
+	if layout, ok := goLayouts[p.DateFormat]; ok {
+		sep := "_"
+		if st.Date.Prefix && st.Date.Sep != "" {
+			sep = st.Date.Sep
+		}
+		st.Date = datePattern{Layout: layout, Prefix: true, Sep: sep}
+	}
+	return st
+}
+
 // datePart renders the document's issue date (ISO) in the style's layout.
 // Empty when the style has no date or the issue date is unknown.
 func (st namingStyle) datePart(isoDate string) string {
@@ -200,7 +252,7 @@ func (st namingStyle) datePart(isoDate string) string {
 // buildFilename combines the model's descriptive name with the date in the
 // folder's style. A date the document doesn't have is left out, not guessed.
 func (st namingStyle) buildFilename(name, isoDate string) string {
-	if st.HasDate {
+	if st.HasDate || st.NoDate {
 		name = stripDates(name)
 	}
 	name = cleanName(name)

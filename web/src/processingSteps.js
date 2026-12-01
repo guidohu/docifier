@@ -1,6 +1,7 @@
 // The steps a document goes through while it is processed, as the server
 // names them (internal/timing): archive indexing uses the first five, the
-// review queue all eight. Each step keeps its colour everywhere — the
+// review queue the first eight, plus the ninth for a user who has scans
+// made searchable. Each step keeps its colour everywhere — the
 // per-file bars in the archive and both charts in Settings — and charts draw
 // steps in this order, which keeps neighbouring colours tellable apart.
 const steps = {
@@ -12,6 +13,7 @@ const steps = {
   retrieve: { label: 'Find similar', slot: 6, hint: 'Loading the index and finding similar documents' },
   analyze: { label: 'LLM: date & summary', slot: 7, hint: 'Language model call finding the date and writing the summary' },
   suggest: { label: 'LLM: name & folder', slot: 8, hint: 'Language model call naming the file (and the folder, for an empty archive)' },
+  textlayer: { label: 'Text layer', slot: 9, hint: 'Making the scan searchable: reading the remaining pages and writing the text layer into the file' },
 }
 
 export function stepLabel(name) {

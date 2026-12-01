@@ -87,6 +87,8 @@ CREATE TABLE IF NOT EXISTS user_settings (
 	owncloud_url            TEXT NOT NULL DEFAULT '',
 	owncloud_user           TEXT NOT NULL DEFAULT '',
 	owncloud_password_enc   TEXT NOT NULL DEFAULT '',
+	-- 1: give scans in the inbox an invisible OCR text layer (see TextLayer).
+	text_layer              INTEGER NOT NULL DEFAULT 0,
 	updated_at              DATETIME
 );
 
@@ -195,7 +197,7 @@ func Open(path string) (*DB, error) {
 		return fail("migrate to multi-user: %w", err)
 	}
 
-	if _, err := db.Exec(schema); err != nil {
+	if _, err := db.Exec(schema + namingSchema); err != nil {
 		return fail("migrate schema: %w", err)
 	}
 
@@ -218,6 +220,7 @@ func Open(path string) (*DB, error) {
 		`ALTER TABLE pending ADD COLUMN accepted_path TEXT`,
 		`ALTER TABLE pending ADD COLUMN correction_id INTEGER`,
 		`ALTER TABLE index_state ADD COLUMN state TEXT NOT NULL DEFAULT 'stopped'`,
+		`ALTER TABLE user_settings ADD COLUMN text_layer INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fail("migrate (%s): %w", stmt, err)
@@ -233,6 +236,14 @@ func Open(path string) (*DB, error) {
 		if _, err := db.Exec(stmt); err != nil {
 			return fail("create index: %w", err)
 		}
+	}
+
+	// Only PDFs are indexed; earlier versions also catalogued every other
+	// file in the archive (videos, spreadsheets, ...), by name only. Forget
+	// those, so they no longer show up as filing examples. (LIKE is
+	// case-insensitive for ASCII, so ".PDF" stays too.)
+	if _, err := db.Exec(`DELETE FROM catalog WHERE path NOT LIKE '%.pdf'`); err != nil {
+		return fail("forget files that aren't PDFs: %w", err)
 	}
 
 	return &DB{db}, nil
@@ -744,6 +755,20 @@ func (d *DB) ResolvePending(user string, id int64, status string) error {
 	return err
 }
 
+// DeletePending forgets one of the user's queue items for good, once its
+// file has been deleted. Only items waiting for a decision (ready, failed or
+// set aside) go: one being read would be written back by the pipeline, and an
+// accepted one stands for a file in the archive. It reports whether a row was
+// deleted.
+func (d *DB) DeletePending(user string, id int64) (bool, error) {
+	res, err := d.Exec(`DELETE FROM pending WHERE username = ? AND id = ? AND status IN ('pending', 'error', 'rejected')`, user, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // ClearPending forgets the user's pending items that were never resolved —
 // used when the upload folder changes, since their source files are not in
 // the new folder.
@@ -991,6 +1016,28 @@ func (d *DB) GetUserSettings(user string) (UserSettings, error) {
 	return s, nil
 }
 
+// TextLayer reports whether the user has docifier give scans that arrive in
+// their inbox an invisible OCR text layer, written into the file itself.
+// Off unless they turned it on. It is kept apart from the folders, so
+// saving those leaves it as it is.
+func (d *DB) TextLayer(user string) (bool, error) {
+	var on bool
+	err := d.QueryRow(`SELECT text_layer FROM user_settings WHERE username = ?`, user).Scan(&on)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return on, err
+}
+
+// SetTextLayer turns the text layer (see TextLayer) on or off for the user.
+func (d *DB) SetTextLayer(user string, on bool) error {
+	_, err := d.Exec(`
+		INSERT INTO user_settings (username, text_layer, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(username) DO UPDATE SET text_layer=excluded.text_layer, updated_at=excluded.updated_at`,
+		user, on, time.Now().UTC())
+	return err
+}
+
 func (d *DB) SaveUserSettings(user string, s UserSettings) error {
 	tx, err := d.Begin()
 	if err != nil {
@@ -1179,7 +1226,9 @@ func (d *DB) RemapPending(user string, upload, archive Remap) error {
 
 // RemapCorrections updates the user's past corrections (the few-shot
 // examples) after their archive folders changed; corrections that pointed into
-// a folder that is gone are dropped.
+// a folder that is gone are dropped. The suggested folder is renamed the same
+// way, so a suggestion that was kept still matches the final folder (see
+// SuggestionQualityOf); one in an archive that is gone is left as it was.
 func (d *DB) RemapCorrections(user string, archive Remap) error {
 	tx, err := d.Begin()
 	if err != nil {
@@ -1187,14 +1236,18 @@ func (d *DB) RemapCorrections(user string, archive Remap) error {
 	}
 	defer tx.Rollback()
 
-	rows, err := tx.Query(`SELECT id, final_dir FROM corrections WHERE username = ?`, user)
+	type row struct {
+		id         int64
+		final, sug string
+	}
+	rows, err := tx.Query(`SELECT id, final_dir, COALESCE(suggested_dir, '') FROM corrections WHERE username = ?`, user)
 	if err != nil {
 		return err
 	}
-	var all []remapRow
+	var all []row
 	for rows.Next() {
-		var r remapRow
-		if err := rows.Scan(&r.id, &r.path); err != nil {
+		var r row
+		if err := rows.Scan(&r.id, &r.final, &r.sug); err != nil {
 			rows.Close()
 			return err
 		}
@@ -1203,7 +1256,7 @@ func (d *DB) RemapCorrections(user string, archive Remap) error {
 	rows.Close()
 
 	for _, r := range all {
-		np, ok := archive(r.path)
+		np, ok := archive(r.final)
 		if !ok {
 			if _, err := tx.Exec(`DELETE FROM corrections WHERE id = ?`, r.id); err != nil {
 				return err
@@ -1213,8 +1266,17 @@ func (d *DB) RemapCorrections(user string, archive Remap) error {
 		if np == "" {
 			np = "."
 		}
-		if np != r.path {
-			if _, err := tx.Exec(`UPDATE corrections SET final_dir = ? WHERE id = ?`, np, r.id); err != nil {
+		ns := r.sug
+		if r.sug != "" {
+			if p, ok := archive(r.sug); ok {
+				if p == "" {
+					p = "."
+				}
+				ns = p
+			}
+		}
+		if np != r.final || ns != r.sug {
+			if _, err := tx.Exec(`UPDATE corrections SET final_dir = ?, suggested_dir = ? WHERE id = ?`, np, ns, r.id); err != nil {
 				return err
 			}
 		}

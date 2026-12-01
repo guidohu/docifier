@@ -386,3 +386,24 @@ func TestRunIndexesBreadthFirstAcrossFolders(t *testing.T) {
 		t.Errorf("indexing order = %v, want %v", started, want)
 	}
 }
+
+func TestScanListsOnlyPDFs(t *testing.T) {
+	archiveRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(archiveRoot, "Media"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writePDF(t, archiveRoot, "invoice.pdf", pdfWithoutEmbeddedText)
+	writePDF(t, archiveRoot, "LETTER.PDF", pdfWithoutEmbeddedText)
+	writePDF(t, archiveRoot, "budget.xlsx", "spreadsheet")
+	writePDF(t, archiveRoot, "notes.txt", "text")
+	writePDF(t, archiveRoot, filepath.Join("Media", "holiday.mp4"), "video")
+	writePDF(t, archiveRoot, filepath.Join("Media", "photo.jpg"), "image")
+
+	paths, err := Scan(context.Background(), localFS(t, archiveRoot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"LETTER.PDF", "invoice.pdf"}; strings.Join(paths, ",") != strings.Join(want, ",") {
+		t.Fatalf("Scan = %v, want %v", paths, want)
+	}
+}

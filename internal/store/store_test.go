@@ -161,7 +161,7 @@ func TestCatalogEmbeddingSource(t *testing.T) {
 func TestPendingCandidatesJSONRoundTrip(t *testing.T) {
 	db := openTestDB(t)
 
-	const candidates = `[{"dir":"_Family","score":0.91,"count":3},{"dir":"_Guido","score":0.88,"count":2}]`
+	const candidates = `[{"dir":"_Family","score":0.91,"count":3},{"dir":"_Alex","score":0.88,"count":2}]`
 	id, err := db.InsertPending(alice, PendingItem{
 		SourcePath: "/upload/scan1.pdf", SuggestedDir: "_Family", SuggestedFilename: "2026-01-01_doc.pdf",
 		CandidatesJSON: candidates,
@@ -1209,6 +1209,28 @@ func TestRemapCorrectionsKeepsExamplesInTheNewNames(t *testing.T) {
 	}
 }
 
+func TestRemapCorrectionsRenamesTheSuggestedFolderToo(t *testing.T) {
+	db := openTestDB(t)
+	db.InsertCorrection(alice, "t", "x", "Finance", "a.pdf", "Finance", "a.pdf", []byte{1})
+	db.InsertCorrection(alice, "t", "x", ".", "r.pdf", ".", "r.pdf", []byte{2})
+	db.InsertCorrection(alice, "t", "x", "Gone/Dir", "b.pdf", "Finance", "b.pdf", []byte{3})
+	before, _ := db.SuggestionQualityOf(alice, 0)
+
+	remap := func(p string) (string, bool) {
+		if strings.HasPrefix(p, "Gone") {
+			return "", false
+		}
+		return prefixing("Family")(p)
+	}
+	if err := db.RemapCorrections(alice, remap); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := db.SuggestionQualityOf(alice, 0)
+	if before.FolderKept != 2 || after.FolderKept != 2 || after.Decisions != 3 {
+		t.Errorf("kept folders must survive the remap: before %+v, after %+v", before.QualityCounts, after.QualityCounts)
+	}
+}
+
 func TestCatalogSizeCountsTheUsersEntriesInBytes(t *testing.T) {
 	db := openTestDB(t)
 	if n, err := db.CatalogSize(alice); err != nil || n != 0 {
@@ -1293,5 +1315,64 @@ func TestPendingCountsEmpty(t *testing.T) {
 	}
 	if len(counts) != 0 {
 		t.Fatalf("want no counts, got %v", counts)
+	}
+}
+
+func TestTextLayerSetting(t *testing.T) {
+	db := openTestDB(t)
+	if on, err := db.TextLayer(alice); err != nil || on {
+		t.Fatalf("off by default: %v, %v", on, err)
+	}
+	if err := db.SetTextLayer(alice, true); err != nil {
+		t.Fatal(err)
+	}
+	// Before any folders are saved, and kept when they are.
+	if s, _ := db.GetUserSettings(alice); s.Configured() {
+		t.Errorf("turning on the text layer must not make up folders: %+v", s)
+	}
+	if err := db.SaveUserSettings(alice, UserSettings{Uploads: []Folder{{Kind: "local", Path: "/in"}}, Archives: []Folder{{Kind: "local", Path: "/out"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if on, _ := db.TextLayer(alice); !on {
+		t.Error("saving folders must keep the text layer setting")
+	}
+	if on, _ := db.TextLayer("bob"); on {
+		t.Error("the setting is per user")
+	}
+	if err := db.SetTextLayer(alice, false); err != nil {
+		t.Fatal(err)
+	}
+	if on, _ := db.TextLayer(alice); on {
+		t.Error("turned off")
+	}
+}
+
+func TestOpenForgetsCatalogEntriesThatArentPDFs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"Finance/invoice.pdf", "Letters/LETTER.PDF", "Media/holiday.mp4", "Finance/budget.xlsx"} {
+		if err := db.InsertCatalogEntry(alice, CatalogEntry{
+			Path: p, Dir: filepath.Dir(p), Filename: filepath.Base(p),
+			Embedding: []byte{1, 2, 3, 4}, EmbeddingSource: "path",
+		}); err != nil {
+			t.Fatalf("insert %s: %v", p, err)
+		}
+	}
+	db.Close()
+
+	db, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sources, err := db.CatalogSources(alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) != 2 || sources["Finance/invoice.pdf"] == "" || sources["Letters/LETTER.PDF"] == "" {
+		t.Fatalf("expected only the PDFs to remain, got %v", sources)
 	}
 }

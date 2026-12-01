@@ -22,12 +22,16 @@ Hardware is configured through environment variables, all optional:
 """
 
 import io
+import json
 import logging
 import os
 import threading
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi.responses import JSONResponse
 from PIL import Image
+
+import textlayer
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("ocrservice")
@@ -200,8 +204,36 @@ def load_models():
 
 @app.get("/health")
 def health():
+    if _device_failed:
+        return JSONResponse({"status": "failed", "device": _device}, status_code=503)
     ready = _recognition_predictor is not None and _detection_predictor is not None
     return {"status": "ok" if ready else "loading", "device": _device}
+
+
+# Set once the GPU stopped working (see _recognize); the process then exits
+# so the container is restarted.
+_device_failed = False
+# How long the 503 answer gets to reach the caller before the process exits.
+_EXIT_DELAY = 1.0
+
+
+def _device_works() -> bool:
+    """Reads the small test page again: whether the device still works at
+    all, after an OCR call failed on it."""
+    try:
+        _recognition_predictor([_test_page()], det_predictor=_detection_predictor)
+        return True
+    except Exception:
+        log.exception("the test page fails on %s too", _device)
+        return False
+
+
+def _exit_for_restart():
+    # os._exit, not sys.exit: this runs in a worker thread, and uvicorn's
+    # graceful shutdown would wait for requests stuck on the broken GPU.
+    log.error("exiting so the container is restarted with a fresh %s context", _device)
+    logging.shutdown()
+    os._exit(1)
 
 
 def _read_image(data: bytes, name: str) -> Image.Image:
@@ -211,7 +243,10 @@ def _read_image(data: bytes, name: str) -> Image.Image:
         raise HTTPException(status_code=400, detail=f"invalid image {name}: {exc}")
 
 
-def _recognize(images: list[Image.Image]) -> list[str]:
+def _recognize(images: list[Image.Image]) -> list[dict]:
+    """Reads the images and returns, for each, its text and the lines it was
+    read from: {"text", "width", "height", "lines": [{"text", "bbox"}]},
+    with bbox [x0, y0, x1, y1] in pixels of the image (origin top left)."""
     if _recognition_predictor is None or _detection_predictor is None:
         raise HTTPException(status_code=503, detail="models still loading")
     # task_names omitted (not [None]): Surya's RecognitionPredictor only
@@ -222,9 +257,36 @@ def _recognize(images: list[Image.Image]) -> list[str]:
     # before any text has been read — this pipeline doesn't know a
     # document's language until after OCR produces text for a downstream
     # model to classify.
+    global _device_failed
     with _ocr_lock:
-        results = _recognition_predictor(images, det_predictor=_detection_predictor)
-    return ["\n".join(line.text for line in r.text_lines) for r in results]
+        if _device_failed:
+            raise HTTPException(status_code=503, detail=f"the {_device} stopped working; the OCR service is restarting")
+        try:
+            results = _recognition_predictor(images, det_predictor=_detection_predictor)
+        except Exception:
+            # After thousands of pages an Intel GPU can stop working for
+            # good, e.g. after a GPU hang the driver bans the context: every
+            # later call then fails at once with "level_zero backend failed
+            # with error: ... (UR_RESULT_ERROR_UNKNOWN)", while /health would
+            # still say ok. Nothing short of a new process recovers from
+            # that. If the test page still reads, the problem was these
+            # pages (too large, say), not the device.
+            if _device == "cpu" or _device_works():
+                raise
+            log.exception("OCR failed on %s and the device no longer works", _device)
+            _device_failed = True
+            threading.Timer(_EXIT_DELAY, _exit_for_restart).start()
+            raise HTTPException(status_code=503, detail=f"the {_device} stopped working; the OCR service is restarting")
+    pages = []
+    for image, r in zip(images, results):
+        lines = [{"text": line.text, "bbox": [float(v) for v in line.bbox]} for line in r.text_lines]
+        pages.append({
+            "text": "\n".join(line["text"] for line in lines),
+            "width": image.width,
+            "height": image.height,
+            "lines": lines,
+        })
+    return pages
 
 
 # Plain `def` endpoints: FastAPI runs them in a worker thread, so a long OCR
@@ -234,14 +296,40 @@ def _recognize(images: list[Image.Image]) -> list[str]:
 @app.post("/ocr")
 def ocr(file: UploadFile = File(...)):
     image = _read_image(file.file.read(), file.filename or "file")
-    [text] = _recognize([image])
-    return {"text": text}
+    [page] = _recognize([image])
+    return {"text": page["text"]}
 
 
 @app.post("/ocr/batch")
 def ocr_batch(files: list[UploadFile] = File(...)):
     """Reads several pages in one call: Surya batches them through its
     models together, which keeps the CPU (or GPU) busier than one page per
-    request. Returns the texts in the order the files were sent."""
+    request. Returns the texts in the order the files were sent, and under
+    "pages" each page's lines with their positions, which is what a text
+    layer is made from (see /pdf/text-layer)."""
     images = [_read_image(f.file.read(), f.filename or f"file {i + 1}") for i, f in enumerate(files)]
-    return {"texts": _recognize(images)}
+    pages = _recognize(images)
+    return {"texts": [p["text"] for p in pages], "pages": pages}
+
+
+@app.post("/pdf/text-layer")
+def pdf_text_layer(file: UploadFile = File(...), layout: str = Form(...)):
+    """Returns the uploaded PDF with an invisible text layer on the pages in
+    layout, so it can be searched and its text copied (see textlayer.py).
+    layout is JSON: {"pages": [{"page": 0-based index, "width": px,
+    "height": px, "lines": [{"text", "bbox"}]}]}, as /ocr/batch returned
+    them for the page images. Answers 422 for a PDF that must not be
+    changed (encrypted, signed); the caller then keeps the original."""
+    try:
+        pages = json.loads(layout)["pages"]
+        if not isinstance(pages, list):
+            raise ValueError("pages must be a list")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=f"invalid layout: {exc}")
+    try:
+        out = textlayer.add_text_layer(file.file.read(), pages)
+    except textlayer.Unsupported as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return Response(content=out, media_type="application/pdf")
