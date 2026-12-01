@@ -19,6 +19,14 @@ Hardware is configured through environment variables, all optional:
                performance cores on Intel CPUs that mix performance and
                efficiency cores, and uses every CPU elsewhere.
   OCR_THREADS  Number of PyTorch CPU threads (default: one per CPU above).
+  OCR_RECYCLE_PAGES
+               Restart after this many pages, 0 for never (default: 500 on
+               a GPU, never on the CPU); see _recycle_pages.
+
+The service restarts itself after OCR_RECYCLE_PAGES pages, and when the GPU
+stops working while running (see _recognize): it answers 503, reports
+itself unhealthy and exits, so Docker starts it afresh; docifier waits for
+it meanwhile.
 """
 
 import io
@@ -204,17 +212,62 @@ def load_models():
 
 @app.get("/health")
 def health():
-    if _device_failed:
-        return JSONResponse({"status": "failed", "device": _device}, status_code=503)
+    if _restarting:
+        return JSONResponse({"status": "restarting", "reason": _restarting, "device": _device}, status_code=503)
     ready = _recognition_predictor is not None and _detection_predictor is not None
     return {"status": "ok" if ready else "loading", "device": _device}
 
 
-# Set once the GPU stopped working (see _recognize); the process then exits
-# so the container is restarted.
-_device_failed = False
+# Why the process is about to exit so the container is restarted (see
+# _recognize), or "" while it serves requests.
+_restarting = ""
 # How long the 503 answer gets to reach the caller before the process exits.
 _EXIT_DELAY = 1.0
+# Pages read since the models were loaded.
+_pages_read = 0
+# How often the memory in use is logged, in pages.
+_MEMORY_LOG_EVERY = 100
+
+
+def _recycle_pages() -> int:
+    """OCR_RECYCLE_PAGES: after how many pages the service restarts itself,
+    0 for never. On a GPU the memory PyTorch and the GPU runtime hold keeps
+    growing with every page of a new size (an integrated GPU's memory is the
+    computer's RAM: 18 GB after a few thousand pages was seen), until the
+    runtime fails. A restart every few hundred pages gives it all back.
+    Default 500 on a GPU, 0 (never) on the CPU."""
+    value = os.environ.get("OCR_RECYCLE_PAGES", "").strip()
+    if value:
+        try:
+            return max(int(value), 0)
+        except ValueError:
+            log.warning("OCR_RECYCLE_PAGES=%r is not a number; using the default", value)
+    return 0 if _device == "cpu" else 500
+
+
+def _memory_in_use() -> str:
+    """The container's memory in use (its cgroup's count, which includes an
+    integrated GPU's buffers), or else this process's peak."""
+    try:
+        with open("/sys/fs/cgroup/memory.current") as f:
+            return f"{int(f.read()) / 2**30:.1f} GiB"
+    except (OSError, ValueError):
+        import resource
+
+        return f"{resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20:.1f} GiB peak"
+
+
+def _free_device_cache():
+    """Hands memory PyTorch keeps cached on the GPU back to the runtime, so
+    it isn't held in blocks of every page size seen so far."""
+    if _device == "cpu":
+        return
+    try:
+        import torch
+
+        getattr(torch, _device).empty_cache()
+    except Exception:
+        log.exception("could not free the %s memory cache", _device)
 
 
 def _device_works() -> bool:
@@ -228,12 +281,22 @@ def _device_works() -> bool:
         return False
 
 
-def _exit_for_restart():
-    # os._exit, not sys.exit: this runs in a worker thread, and uvicorn's
-    # graceful shutdown would wait for requests stuck on the broken GPU.
-    log.error("exiting so the container is restarted with a fresh %s context", _device)
-    logging.shutdown()
-    os._exit(1)
+def _restart(reason: str, failed: bool):
+    """Stops taking requests (they and /health get 503, which docifier
+    waits out) and exits shortly, after the current answer went out, so
+    Docker (restart: unless-stopped) starts the container afresh."""
+    global _restarting
+    _restarting = reason
+
+    def exit_now():
+        # os._exit, not sys.exit: this runs in a worker thread, and
+        # uvicorn's graceful shutdown would wait for requests stuck on a
+        # broken GPU.
+        log.warning("exiting so the container is restarted: %s", reason)
+        logging.shutdown()
+        os._exit(1 if failed else 0)
+
+    threading.Timer(_EXIT_DELAY, exit_now).start()
 
 
 def _read_image(data: bytes, name: str) -> Image.Image:
@@ -247,36 +310,45 @@ def _recognize(images: list[Image.Image]) -> list[dict]:
     """Reads the images and returns, for each, its text and the lines it was
     read from: {"text", "width", "height", "lines": [{"text", "bbox"}]},
     with bbox [x0, y0, x1, y1] in pixels of the image (origin top left)."""
+    global _pages_read
     if _recognition_predictor is None or _detection_predictor is None:
         raise HTTPException(status_code=503, detail="models still loading")
-    # task_names omitted (not [None]): Surya's RecognitionPredictor only
-    # fills in its default task (ocr_with_boxes) when the whole argument is
-    # None, not when it's a list containing None — passing [None] propagates
-    # an invalid task name straight into its internal task validation and
-    # crashes. Letting it default also sidesteps committing to one language
-    # before any text has been read — this pipeline doesn't know a
-    # document's language until after OCR produces text for a downstream
-    # model to classify.
-    global _device_failed
     with _ocr_lock:
-        if _device_failed:
-            raise HTTPException(status_code=503, detail=f"the {_device} stopped working; the OCR service is restarting")
+        if _restarting:
+            raise HTTPException(status_code=503, detail=f"the OCR service is restarting: {_restarting}")
         try:
+            # task_names omitted (not [None]): Surya's RecognitionPredictor
+            # only fills in its default task (ocr_with_boxes) when the whole
+            # argument is None, not when it's a list containing None —
+            # passing [None] propagates an invalid task name straight into
+            # its internal task validation and crashes. Letting it default
+            # also sidesteps committing to one language before any text has
+            # been read — this pipeline doesn't know a document's language
+            # until after OCR produces text for a downstream model to
+            # classify.
             results = _recognition_predictor(images, det_predictor=_detection_predictor)
         except Exception:
             # After thousands of pages an Intel GPU can stop working for
-            # good, e.g. after a GPU hang the driver bans the context: every
-            # later call then fails at once with "level_zero backend failed
-            # with error: ... (UR_RESULT_ERROR_UNKNOWN)", while /health would
-            # still say ok. Nothing short of a new process recovers from
-            # that. If the test page still reads, the problem was these
-            # pages (too large, say), not the device.
+            # good: every later call then fails at once with "level_zero
+            # backend failed with error: ... (UR_RESULT_ERROR_UNKNOWN)",
+            # while /health would still say ok. Nothing short of a new
+            # process recovers from that. If the test page still reads, the
+            # problem was these pages (too large, say), not the device.
             if _device == "cpu" or _device_works():
                 raise
             log.exception("OCR failed on %s and the device no longer works", _device)
-            _device_failed = True
-            threading.Timer(_EXIT_DELAY, _exit_for_restart).start()
+            _restart(f"the {_device} stopped working", failed=True)
             raise HTTPException(status_code=503, detail=f"the {_device} stopped working; the OCR service is restarting")
+        finally:
+            _free_device_cache()
+
+        before, _pages_read = _pages_read, _pages_read + len(images)
+        if _pages_read // _MEMORY_LOG_EVERY > before // _MEMORY_LOG_EVERY:
+            log.info("%d pages read since start, memory in use: %s", _pages_read, _memory_in_use())
+        limit = _recycle_pages()
+        if limit and _pages_read >= limit:
+            _restart(f"{_pages_read} pages read (OCR_RECYCLE_PAGES={limit}), "
+                     f"memory in use: {_memory_in_use()}", failed=False)
     pages = []
     for image, r in zip(images, results):
         lines = [{"text": line.text, "bbox": [float(v) for v in line.bbox]} for line in r.text_lines]
@@ -326,6 +398,8 @@ def pdf_text_layer(file: UploadFile = File(...), layout: str = Form(...)):
             raise ValueError("pages must be a list")
     except (ValueError, KeyError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"invalid layout: {exc}")
+    if _restarting:
+        raise HTTPException(status_code=503, detail=f"the OCR service is restarting: {_restarting}")
     try:
         out = textlayer.add_text_layer(file.file.read(), pages)
     except textlayer.Unsupported as exc:

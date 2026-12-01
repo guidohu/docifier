@@ -195,30 +195,19 @@ func (c *Client) AddTextLayer(ctx context.Context, pdf []byte, pages []LayerPage
 		return nil, fmt.Errorf("build request: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, textLayerTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/pdf/text-layer", &body)
+	ans, err := c.call(ctx, "/pdf/text-layer", w.FormDataContentType(), body.Bytes(), textLayerTimeout)
 	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
+		return nil, err
 	}
-	req.Header.Set("Content-Type", w.FormDataContentType())
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("call ocr service (is it running on %s?): %w", c.BaseURL, err)
-	}
-	defer resp.Body.Close()
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
-	}
-	switch resp.StatusCode {
+	respBody := ans.body
+	switch ans.code {
 	case http.StatusOK:
 	case http.StatusNotFound:
 		return nil, errors.New("the OCR service can't add text layers yet — update the docifier-ocr image")
 	case http.StatusUnprocessableEntity:
 		return nil, fmt.Errorf("%w: %s", ErrUnsupportedPDF, detail(respBody))
 	default:
-		return nil, fmt.Errorf("ocr service returned %s: %s", resp.Status, detail(respBody))
+		return nil, fmt.Errorf("ocr service returned %s: %s", ans.status, detail(respBody))
 	}
 	if !bytes.HasPrefix(respBody, []byte("%PDF")) {
 		return nil, errors.New("ocr service did not return a PDF")
@@ -239,10 +228,7 @@ func detail(body []byte) string {
 }
 
 // post sends the images as multipart form files under field and decodes the
-// JSON response into out. While the sidecar is unavailable (not answering,
-// or 503: still loading its models, or restarting after its GPU stopped
-// working) it waits and tries again, up to c.WaitFor, so documents queued
-// meanwhile are read once it is back instead of failing one after another.
+// JSON response into out.
 func (c *Client) post(ctx context.Context, path, field string, pngs [][]byte, out any) error {
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
@@ -259,13 +245,49 @@ func (c *Client) post(ctx context.Context, path, field string, pngs [][]byte, ou
 		return fmt.Errorf("build request: %w", err)
 	}
 
+	ans, err := c.call(ctx, path, w.FormDataContentType(), body.Bytes(), pageTimeout*time.Duration(len(pngs)))
+	if err != nil {
+		return err
+	}
+	if ans.code == http.StatusNotFound && path != "/ocr" {
+		return errNoBatchEndpoint
+	}
+	if ans.code != http.StatusOK {
+		return fmt.Errorf("ocr service returned %s: %s", ans.status, string(ans.body))
+	}
+	if err := json.Unmarshal(ans.body, out); err != nil {
+		return fmt.Errorf("decode response: %w", err)
+	}
+	return nil
+}
+
+// answer is the sidecar's response to a call.
+type answer struct {
+	code   int
+	status string
+	body   []byte
+}
+
+// call POSTs body to path, each attempt bounded by timeout. While the
+// sidecar is unavailable (not answering, or 503: still loading its models,
+// or restarting — it does so every few hundred pages on a GPU, and when its
+// GPU stopped working) it waits and tries again, up to c.WaitFor, so
+// documents queued meanwhile are read once it is back instead of failing
+// one after another.
+func (c *Client) call(ctx context.Context, path, contentType string, body []byte, timeout time.Duration) (answer, error) {
 	giveUp := time.Now().Add(c.WaitFor)
 	logged := false
 	for {
-		err := c.postOnce(ctx, path, w.FormDataContentType(), body.Bytes(), len(pngs), out)
+		ans, err := c.callOnce(ctx, path, contentType, body, timeout)
+		if err == nil && ans.code == http.StatusServiceUnavailable {
+			err = unavailableError{fmt.Errorf("ocr service returned %s: %s", ans.status, detail(ans.body))}
+		}
 		var u unavailableError
-		if !errors.As(err, &u) || !time.Now().Before(giveUp) {
-			return err
+		if !errors.As(err, &u) {
+			return ans, err
+		}
+		if !time.Now().Before(giveUp) {
+			return answer{}, err
 		}
 		if !logged {
 			log.Printf("%v; waiting for it (up to %s)", err, time.Until(giveUp).Round(time.Second))
@@ -273,7 +295,7 @@ func (c *Client) post(ctx context.Context, path, field string, pngs [][]byte, ou
 		}
 		select {
 		case <-ctx.Done():
-			return err
+			return answer{}, err
 		case <-time.After(c.RetryEvery):
 		}
 	}
@@ -286,13 +308,13 @@ type unavailableError struct{ err error }
 func (e unavailableError) Error() string { return e.err.Error() }
 func (e unavailableError) Unwrap() error { return e.err }
 
-// postOnce is one attempt of post.
-func (c *Client) postOnce(ctx context.Context, path, contentType string, body []byte, pages int, out any) error {
-	ctx, cancel := context.WithTimeout(ctx, pageTimeout*time.Duration(pages))
+// callOnce is one attempt of call.
+func (c *Client) callOnce(ctx context.Context, path, contentType string, body []byte, timeout time.Duration) (answer, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("build request: %w", err)
+		return answer{}, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", contentType)
 
@@ -302,27 +324,14 @@ func (c *Client) postOnce(ctx context.Context, path, contentType string, body []
 		if ctx.Err() == nil {
 			// Not answering at all (refused, reset, name not found while
 			// its container restarts), rather than too slow.
-			return unavailableError{err}
+			return answer{}, unavailableError{err}
 		}
-		return err
+		return answer{}, err
 	}
 	defer resp.Body.Close()
-
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("read response: %w", err)
+		return answer{}, fmt.Errorf("read response: %w", err)
 	}
-	if resp.StatusCode == http.StatusNotFound && path != "/ocr" {
-		return errNoBatchEndpoint
-	}
-	if resp.StatusCode == http.StatusServiceUnavailable {
-		return unavailableError{fmt.Errorf("ocr service returned %s: %s", resp.Status, detail(respBody))}
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("ocr service returned %s: %s", resp.Status, string(respBody))
-	}
-	if err := json.Unmarshal(respBody, out); err != nil {
-		return fmt.Errorf("decode response: %w", err)
-	}
-	return nil
+	return answer{code: resp.StatusCode, status: resp.Status, body: respBody}, nil
 }

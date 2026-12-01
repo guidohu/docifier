@@ -461,7 +461,10 @@ folder. Logs: `docker compose logs -f docifier`.
   (or set `COMPOSE_FILE=docker-compose.yml:docker-compose.intel.yml` in
   `.env`). The host only needs the kernel's GPU driver (`ls /dev/dri`). If
   the GPU doesn't work, OCR falls back to the CPU and says so in
-  `docker compose logs ocr`.
+  `docker compose logs ocr`. On the GPU the OCR service restarts itself
+  every 500 pages (`OCR_RECYCLE_PAGES`, 0 for never), because its memory use
+  grows until the GPU runtime fails, and whenever the GPU stops working;
+  docifier waits for it meanwhile.
 - **OCR CPU settings:** the OCR service runs on the performance cores only
   when the CPU mixes performance and efficiency cores (recent Intel CPUs),
   which is faster than using all of them. Override with `OCR_CPUS` (`all` or

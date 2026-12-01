@@ -31,6 +31,11 @@ services:
       # Keep the GPU kernels PyTorch compiles on first use (in the
       # ocr-models folder), so later starts and first pages are faster.
       - SYCL_CACHE_PERSISTENT=1
+      # Restart the OCR service after this many pages (0: never). On the
+      # GPU its memory use keeps growing until the GPU runtime fails; a
+      # restart (about a minute, docifier waits) gives it all back. The
+      # log shows the memory in use every 100 pages.
+      - OCR_RECYCLE_PAGES=${OCR_RECYCLE_PAGES:-500}
     # A hard limit instead, enforced by Docker: list the CPUs the container
     # may use at all. On hybrid Intel CPUs the performance cores are printed
     # by `cat /sys/devices/cpu_core/cpus` on the host (e.g. 0-5).

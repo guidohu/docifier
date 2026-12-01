@@ -69,6 +69,28 @@ func TestAddTextLayerSendsThePDFAndLayout(t *testing.T) {
 	}
 }
 
+func TestAddTextLayerWaitsWhileServiceRestarts(t *testing.T) {
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if requests == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			w.Write([]byte(`{"detail":"the OCR service is restarting: 500 pages read"}`))
+			return
+		}
+		w.Write([]byte("%PDF-1.4 with text"))
+	}))
+	defer srv.Close()
+
+	out, err := quickRetries(New(srv.URL)).AddTextLayer(context.Background(), []byte("%PDF-1.4"), []LayerPage{{Index: 0}})
+	if err != nil || string(out) != "%PDF-1.4 with text" {
+		t.Errorf("out = %q, err = %v", out, err)
+	}
+	if requests != 2 {
+		t.Errorf("got %d requests, want 2", requests)
+	}
+}
+
 func TestAddTextLayerRefusal(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnprocessableEntity)
