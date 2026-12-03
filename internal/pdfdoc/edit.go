@@ -97,6 +97,38 @@ func RotatePages(ctx context.Context, data []byte, pages []int, degrees int) ([]
 	return out.Bytes(), nil
 }
 
+// ErrBadSplit is returned for a split that would leave one part without
+// pages.
+var ErrBadSplit = errors.New("a document can only be split between two of its pages")
+
+// Split cuts the PDF in data in two before page at (1-based): the first
+// part has the pages before it, the second that page and the ones after.
+// Each part needs at least one page, so at is 2 to the page count.
+func Split(ctx context.Context, data []byte, at int) (first, second []byte, err error) {
+	conf := editConfig()
+	n, err := api.PageCount(ctx, bytes.NewReader(data), conf)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read pdf: %w", err)
+	}
+	if at < 2 || at > n {
+		return nil, nil, ErrBadSplit
+	}
+	cut := func(sel string) ([]byte, error) {
+		var out bytes.Buffer
+		if err := api.RemovePages(ctx, bytes.NewReader(data), &out, []string{sel}, conf); err != nil {
+			return nil, fmt.Errorf("split: %w", err)
+		}
+		return out.Bytes(), nil
+	}
+	if first, err = cut(fmt.Sprintf("%d-%d", at, n)); err != nil {
+		return nil, nil, err
+	}
+	if second, err = cut(fmt.Sprintf("1-%d", at-1)); err != nil {
+		return nil, nil, err
+	}
+	return first, second, nil
+}
+
 // Merge joins the PDFs into one, their pages in the order given.
 func Merge(ctx context.Context, docs [][]byte) ([]byte, error) {
 	if len(docs) < 2 {

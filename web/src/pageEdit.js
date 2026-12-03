@@ -1,7 +1,8 @@
-// Changing the pages of a document in the inbox — deleting or turning them —
-// the same way from wherever it is offered (the page thumbnails beside the
-// document, the page images on a phone).
-import { deletePendingPages, retryPending, rotatePendingPages } from './api.js'
+// Changing the pages of a document in the inbox — deleting or turning them,
+// or splitting the document in two — the same way from wherever it is
+// offered (the page thumbnails beside the document, the page images on a
+// phone).
+import { deletePendingPages, retryPending, rotatePendingPages, splitPending } from './api.js'
 import { confirmDialog, toast } from './ui.js'
 
 // A toast action that asks for a new suggestion, for a document that has one
@@ -70,5 +71,43 @@ export async function rotatePages(item, pages, degrees, { onSuggestAgain } = {})
   }
   const action = suggestAgainAction(item, onSuggestAgain)
   if (action) toast(list.length === 1 ? `Page ${list[0]} turned.` : `${list.length} pages turned.`, { tone: 'info', action })
+  return true
+}
+
+function fileName(p) {
+  return (p ?? '').split(/[\\/]/).pop()
+}
+
+// "Page 3" or "Pages 3–5", with the verb to match.
+function pagesPhrase(from, to, one, many) {
+  return from === to ? `Page ${from} ${one}` : `Pages ${from}–${to} ${many}`
+}
+
+// Cuts a document of count pages in two before page at (1-based), after
+// asking: for a scan that holds more than one letter. The pages from there
+// on become a new document next to it, and both get their own suggestion.
+// Resolves to true once it is split.
+export async function splitDocument(item, at, count) {
+  if (at < 2 || at > count) return false
+  const name = fileName(item.sourcePath)
+  const ok = await confirmDialog({
+    title: `Split into two documents before page ${at}?`,
+    message: 'For a scan that holds more than one letter: each part is filed on its own.',
+    details: [
+      `${pagesPhrase(1, at - 1, 'stays', 'stay')} in ${name}.`,
+      `${pagesPhrase(at, count, 'becomes', 'become')} a new document in the same inbox folder.`,
+      'Both are read again and get their own suggestion.',
+    ],
+    confirmLabel: 'Split',
+  })
+  if (!ok) return false
+  let res
+  try {
+    res = await splitPending(item.id, at)
+  } catch (e) {
+    toast(e.message || "Couldn't split the document.", { tone: 'error' })
+    return false
+  }
+  toast(`Split into ${name} and ${fileName(res.path)}. Reading both…`, { tone: 'success' })
   return true
 }

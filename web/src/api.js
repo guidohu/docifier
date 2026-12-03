@@ -108,6 +108,13 @@ export function rotatePendingPages(id, pages, degrees) {
   return request(`/api/pending/${id}/rotate-pages`, { method: 'POST', body: JSON.stringify({ pages, degrees }) })
 }
 
+// Cuts a document in the inbox in two before page at (1-based): the pages
+// from there on become a new document next to it. Both are read again.
+// Resolves to { id, newId, path }.
+export function splitPending(id, at) {
+  return request(`/api/pending/${id}/split`, { method: 'POST', body: JSON.stringify({ at }) })
+}
+
 // Joins documents into the first of them, their pages in the order given; it
 // is then read again. Resolves to { id, failed, error }.
 export function combinePending(ids) {

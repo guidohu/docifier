@@ -40,7 +40,7 @@ import subprocess
 import sys
 import threading
 
-from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
 from fastapi.responses import JSONResponse
 from PIL import Image
 
@@ -370,14 +370,34 @@ def _read_image(data: bytes, name: str) -> Image.Image:
         raise HTTPException(status_code=400, detail=f"invalid image {name}: {exc}")
 
 
-def _recognize(images: list[Image.Image]) -> list[dict]:
+# Header with which a caller asks for 429 instead of a place in the queue
+# while another OCR call runs (see _recognize).
+_REJECT_WHEN_BUSY = "X-Reject-When-Busy"
+
+
+def _acquire(reject_when_busy: bool):
+    """Takes _ocr_lock. A caller that set the reject-when-busy header gets
+    429 at once while another call holds it, rather than waiting here: its
+    own timeout would run out meanwhile, before its pages are even started.
+    docifier sends one call at a time, but one it gave up on (timed out) is
+    still being read here — threads can't be cancelled — and the next one
+    would queue behind it. Told "busy", docifier waits on its side, where no
+    timeout runs, and tries again."""
+    if not reject_when_busy:
+        _ocr_lock.acquire()
+    elif not _ocr_lock.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail="busy reading other pages", headers={"Retry-After": "5"})
+
+
+def _recognize(images: list[Image.Image], reject_when_busy: bool = False) -> list[dict]:
     """Reads the images and returns, for each, its text and the lines it was
     read from: {"text", "width", "height", "lines": [{"text", "bbox"}]},
     with bbox [x0, y0, x1, y1] in pixels of the image (origin top left)."""
     global _pages_read
     if _recognition_predictor is None or _detection_predictor is None:
         raise HTTPException(status_code=503, detail="models still loading")
-    with _ocr_lock:
+    _acquire(reject_when_busy)
+    try:
         if _restarting:
             raise HTTPException(status_code=503, detail=f"the OCR service is restarting: {_restarting}")
         try:
@@ -413,6 +433,8 @@ def _recognize(images: list[Image.Image]) -> list[dict]:
         if limit and _pages_read >= limit:
             _restart(f"{_pages_read} pages read (OCR_RECYCLE_PAGES={limit}), "
                      f"memory in use: {_memory_in_use()}", failed=False)
+    finally:
+        _ocr_lock.release()
     pages = []
     for image, r in zip(images, results):
         lines = [{"text": line.text, "bbox": [float(v) for v in line.bbox]} for line in r.text_lines]
@@ -430,21 +452,21 @@ def _recognize(images: list[Image.Image]) -> list[dict]:
 
 
 @app.post("/ocr")
-def ocr(file: UploadFile = File(...)):
+def ocr(file: UploadFile = File(...), reject_when_busy: str = Header("", alias=_REJECT_WHEN_BUSY)):
     image = _read_image(file.file.read(), file.filename or "file")
-    [page] = _recognize([image])
+    [page] = _recognize([image], reject_when_busy == "1")
     return {"text": page["text"]}
 
 
 @app.post("/ocr/batch")
-def ocr_batch(files: list[UploadFile] = File(...)):
+def ocr_batch(files: list[UploadFile] = File(...), reject_when_busy: str = Header("", alias=_REJECT_WHEN_BUSY)):
     """Reads several pages in one call: Surya batches them through its
     models together, which keeps the CPU (or GPU) busier than one page per
     request. Returns the texts in the order the files were sent, and under
     "pages" each page's lines with their positions, which is what a text
     layer is made from (see /pdf/text-layer)."""
     images = [_read_image(f.file.read(), f.filename or f"file {i + 1}") for i, f in enumerate(files)]
-    pages = _recognize(images)
+    pages = _recognize(images, reject_when_busy == "1")
     return {"texts": [p["text"] for p in pages], "pages": pages}
 
 

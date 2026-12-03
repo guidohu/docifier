@@ -5,7 +5,7 @@
 import { ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import { fetchPendingPages, pendingPageUrl } from '../api.js'
-import { deletePages, rotatePages } from '../pageEdit.js'
+import { deletePages, rotatePages, splitDocument } from '../pageEdit.js'
 
 const props = defineProps({
   id: { type: Number, required: true },
@@ -13,7 +13,8 @@ const props = defineProps({
   teaser: { type: Boolean, default: false },
   // Bumped by the caller whenever the document changed.
   version: { type: Number, default: 0 },
-  // With the queue item: each page gets buttons to turn it and delete it.
+  // With the queue item: each page gets buttons to turn it and delete it, and
+  // the document can be split in two between pages.
   item: { type: Object, default: null },
 })
 const emit = defineEmits(['changed', 'reprocess'])
@@ -62,6 +63,16 @@ async function rotate(n, degrees) {
     busy.value = false
   }
 }
+
+async function split(at) {
+  if (busy.value || !props.item) return
+  busy.value = true
+  try {
+    if (await splitDocument(props.item, at, count.value)) emit('changed')
+  } finally {
+    busy.value = false
+  }
+}
 </script>
 
 <template>
@@ -80,36 +91,46 @@ async function rotate(n, degrees) {
     </template>
     <template v-else>
       <div v-if="!count" class="page page-loading" />
-      <figure v-for="n in count" :key="n" class="page">
-        <img :src="pendingPageUrl(id, n, { v: fileVersion })" :alt="`Page ${n} of ${count}`" :loading="n > 1 ? 'lazy' : 'eager'" />
-        <figcaption v-if="count > 1 || item" class="faint">
-          <template v-if="count > 1">{{ n }} / {{ count }}</template><span v-if="blank.includes(n)" class="blank-tag">Blank</span>
-          <template v-if="item">
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm btn-icon page-act"
-              :disabled="busy"
-              :aria-label="`Turn page ${n} left`"
-              @click="rotate(n, -90)"
-            ><Icon name="rotate-ccw" :size="15" /></button>
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm btn-icon page-act"
-              :disabled="busy"
-              :aria-label="`Turn page ${n} right`"
-              @click="rotate(n, 90)"
-            ><Icon name="rotate-cw" :size="15" /></button>
-            <button
-              v-if="count > 1"
-              type="button"
-              class="btn btn-ghost btn-sm page-act page-del"
-              :disabled="busy"
-              :aria-label="`Delete page ${n}`"
-              @click="remove(n)"
-            ><Icon name="trash" :size="13" /> Delete page</button>
-          </template>
-        </figcaption>
-      </figure>
+      <template v-for="n in count" :key="n">
+        <button
+          v-if="item && n > 1"
+          type="button"
+          class="btn btn-ghost btn-sm split-here"
+          :disabled="busy"
+          :aria-label="`Split into two documents before page ${n}`"
+          @click="split(n)"
+        ><Icon name="scissors" :size="14" /> Split here</button>
+        <figure class="page">
+          <img :src="pendingPageUrl(id, n, { v: fileVersion })" :alt="`Page ${n} of ${count}`" :loading="n > 1 ? 'lazy' : 'eager'" />
+          <figcaption v-if="count > 1 || item" class="faint">
+            <template v-if="count > 1">{{ n }} / {{ count }}</template><span v-if="blank.includes(n)" class="blank-tag">Blank</span>
+            <template v-if="item">
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm btn-icon page-act"
+                :disabled="busy"
+                :aria-label="`Turn page ${n} left`"
+                @click="rotate(n, -90)"
+              ><Icon name="rotate-ccw" :size="15" /></button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm btn-icon page-act"
+                :disabled="busy"
+                :aria-label="`Turn page ${n} right`"
+                @click="rotate(n, 90)"
+              ><Icon name="rotate-cw" :size="15" /></button>
+              <button
+                v-if="count > 1"
+                type="button"
+                class="btn btn-ghost btn-sm page-act page-del"
+                :disabled="busy"
+                :aria-label="`Delete page ${n}`"
+                @click="remove(n)"
+              ><Icon name="trash" :size="13" /> Delete page</button>
+            </template>
+          </figcaption>
+        </figure>
+      </template>
     </template>
   </div>
 </template>
@@ -169,6 +190,22 @@ figcaption {
 
 .page-del:hover:not(:disabled) {
   color: var(--danger);
+}
+
+/* Between two pages: a dashed cut line with the button in its middle. */
+.split-here {
+  width: 100%;
+  max-width: 900px;
+  gap: 0.4rem;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.split-here::before,
+.split-here::after {
+  content: '';
+  flex: 1;
+  border-top: 1px dashed var(--border-strong);
 }
 
 .pages-note {

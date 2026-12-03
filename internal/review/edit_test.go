@@ -233,3 +233,78 @@ func TestCombineRefusesBadRequests(t *testing.T) {
 		t.Error("refused combines must leave the files alone")
 	}
 }
+
+func TestSplitCutsADocumentInTwoNextToEachOther(t *testing.T) {
+	e := newEnv(t)
+	if err := os.MkdirAll(filepath.Join(e.uploadDir, "Letters"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	id := e.scanPDF("Letters/scan.pdf", store.PendingItem{SuggestedFilename: "letter.pdf"}, "a1", "a2", "b1", "b2")
+	// The obvious name is taken by a document filed earlier.
+	filed := e.scan("Letters/scan (2).pdf", store.PendingItem{})
+	if err := e.srv.App.DB.ResolvePending(alice, filed, "accepted"); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(e.uploadDir, "Letters", "scan (2).pdf"))
+	a := e.as(alice)
+
+	rec := a.do("POST", "/api/pending/"+itoa(id)+"/split", splitRequest{At: 3})
+	var got splitResponse
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &got) != nil {
+		t.Fatalf("split: status %d, body %s", rec.Code, rec.Body.String())
+	}
+	if got.ID != id || got.NewID == 0 || got.NewID == id || got.Path != "Letters/scan (3).pdf" {
+		t.Errorf("split = %+v, want the same id, a new one, and Letters/scan (3).pdf", got)
+	}
+	if pages := e.pagesOf("Letters/scan.pdf"); strings.Join(pages, ",") != "a1,a2" {
+		t.Errorf("first part = %v, want [a1 a2]", pages)
+	}
+	if pages := e.pagesOf("Letters/scan (3).pdf"); strings.Join(pages, ",") != "b1,b2" {
+		t.Errorf("second part = %v, want [b1 b2]", pages)
+	}
+	list := a.list()
+	ids := map[int64]bool{}
+	for _, it := range list.Processing {
+		ids[it.ID] = true
+	}
+	if len(list.Processing) != 2 || !ids[id] || !ids[got.NewID] || len(list.Pending) != 0 {
+		t.Errorf("queue = %+v, want both parts being read", list)
+	}
+}
+
+func TestSplitRefusesBadRequests(t *testing.T) {
+	e := newEnv(t)
+	x := e.scanPDF("x.pdf", store.PendingItem{}, "x1", "x2")
+	one := e.scanPDF("one.pdf", store.PendingItem{}, "only")
+	busy := e.scanPDF("busy.pdf", store.PendingItem{}, "z1", "z2")
+	if _, err := e.srv.App.DB.MarkProcessing(alice, "busy.pdf"); err != nil {
+		t.Fatal(err)
+	}
+	a := e.as(alice)
+	for name, tc := range map[string]struct {
+		id   int64
+		body any
+		want int
+	}{
+		"no page":            {x, map[string]int{}, 400},
+		"before page 1":      {x, splitRequest{At: 1}, 400},
+		"past the end":       {x, splitRequest{At: 3}, 400},
+		"a single page":      {one, splitRequest{At: 2}, 400},
+		"one being read":     {busy, splitRequest{At: 2}, 409},
+		"unknown":            {9999, splitRequest{At: 2}, 404},
+		"not a request body": {x, "at 2", 400},
+	} {
+		if rec := a.do("POST", "/api/pending/"+itoa(tc.id)+"/split", tc.body); rec.Code != tc.want {
+			t.Errorf("%s: status %d, want %d (%s)", name, rec.Code, tc.want, rec.Body.String())
+		}
+	}
+	if rec := e.as(bob).do("POST", "/api/pending/"+itoa(x)+"/split", splitRequest{At: 2}); rec.Code != 404 {
+		t.Errorf("bob: status %d, want 404", rec.Code)
+	}
+	if len(e.pagesOf("x.pdf")) != 2 || len(e.pagesOf("busy.pdf")) != 2 {
+		t.Error("refused splits must leave the files alone")
+	}
+	if files := filesIn(t, e.uploadDir); len(files) != 3 {
+		t.Errorf("refused splits must not add files: %v", files)
+	}
+}

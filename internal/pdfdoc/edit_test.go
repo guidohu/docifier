@@ -137,6 +137,35 @@ func TestMergeJoinsPagesInOrder(t *testing.T) {
 	}
 }
 
+func TestSplitCutsBeforeThePageGiven(t *testing.T) {
+	ctx := context.Background()
+	data := pdftest.Build("one", "two", "three", "four")
+	for at, want := range map[int][2]string{
+		2: {"one", "two,three,four"},
+		3: {"one,two", "three,four"},
+		4: {"one,two,three", "four"},
+	} {
+		first, second, err := Split(ctx, data, at)
+		if err != nil {
+			t.Fatalf("Split at %d: %v", at, err)
+		}
+		if got := strings.Join(pageTexts(t, first), ","); got != want[0] {
+			t.Errorf("split at %d: first part = %s, want %s", at, got, want[0])
+		}
+		if got := strings.Join(pageTexts(t, second), ","); got != want[1] {
+			t.Errorf("split at %d: second part = %s, want %s", at, got, want[1])
+		}
+	}
+	for _, at := range []int{-1, 0, 1, 5} {
+		if _, _, err := Split(ctx, data, at); !errors.Is(err, ErrBadSplit) {
+			t.Errorf("split at %d: err = %v, want ErrBadSplit", at, err)
+		}
+	}
+	if _, _, err := Split(ctx, pdftest.Build("only"), 2); !errors.Is(err, ErrBadSplit) {
+		t.Errorf("splitting a single page: err = %v, want ErrBadSplit", err)
+	}
+}
+
 func TestPagesFlagsBlankPages(t *testing.T) {
 	pages, err := Pages(writePDF(t, pdftest.Build("Invoice", "", "Terms")))
 	if err != nil {

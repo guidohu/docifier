@@ -161,7 +161,7 @@ func TestTheAPIRequiresALogin(t *testing.T) {
 	for _, tc := range [][2]string{
 		{"GET", "/api/pending"}, {"POST", "/api/pending/1/accept"}, {"POST", "/api/pending/1/reject"},
 		{"POST", "/api/pending/reprocess-all"}, {"GET", "/api/pending/1/file"}, {"GET", "/api/pending/1/pages"}, {"GET", "/api/pending/1/pages/1"}, {"GET", "/thumbnail/1"},
-		{"POST", "/api/pending/1/delete-pages"}, {"POST", "/api/pending/combine"},
+		{"POST", "/api/pending/1/delete-pages"}, {"POST", "/api/pending/1/split"}, {"POST", "/api/pending/combine"},
 		{"GET", "/api/archive/status"}, {"POST", "/api/archive/sync"}, {"POST", "/api/archive/purge"}, {"GET", "/api/archive/browse"},
 		{"GET", "/api/archive/file?path=x.pdf"}, {"GET", "/api/settings"}, {"PUT", "/api/settings"},
 		{"GET", "/api/ollama/tags"}, {"POST", "/api/browse"}, {"POST", "/api/browse/mkdir"}, {"GET", "/api/me"},
@@ -239,6 +239,7 @@ func TestUsersCannotTouchEachOthersItems(t *testing.T) {
 		{"GET", "/api/pending/" + itoa(id) + "/pages/1"},
 		{"POST", "/api/pending/" + itoa(id) + "/delete-pages"},
 		{"POST", "/api/pending/" + itoa(id) + "/rotate-pages"},
+		{"POST", "/api/pending/" + itoa(id) + "/split"},
 		{"GET", "/thumbnail/" + itoa(id)},
 		{"POST", "/api/pending/" + itoa(id) + "/reject"},
 		{"POST", "/api/pending/" + itoa(id) + "/retry"},

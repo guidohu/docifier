@@ -66,7 +66,7 @@ func (s *Server) handleAPIUpload(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "the inbox folder is not available — check it in Settings")
 		return
 	}
-	target, prefix, err := uploadTarget(upload, r.URL.Query().Get("folder"))
+	prefix, err := uploadTarget(upload, r.URL.Query().Get("folder"))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -107,7 +107,7 @@ func (s *Server) handleAPIUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		res := uploadResult{Name: part.FileName()}
-		rel, err := s.saveUpload(r.Context(), user, u, target, prefix, part)
+		rel, err := s.saveUpload(r.Context(), user, u, upload, prefix, part)
 		part.Close()
 		if err != nil {
 			var tooBig *http.MaxBytesError
@@ -128,28 +128,28 @@ func (s *Server) handleAPIUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// uploadTarget returns the inbox folder to write into and the prefix its
+// uploadTarget returns the inbox folder to write into, as the path its
 // files have in the queue: with several inbox folders, the one called
 // folder ("" for the first); with one, that one (folder must be "" or its
-// name — it has no prefix).
-func uploadTarget(upload storage.FS, folder string) (storage.FS, string, error) {
+// name — it is the root, "").
+func uploadTarget(upload storage.FS, folder string) (string, error) {
 	un, ok := upload.(*storage.Union)
 	if !ok {
-		return upload, "", nil
+		return "", nil
 	}
 	mounts := un.Mounts()
 	if len(mounts) == 0 {
-		return nil, "", errors.New("no inbox folder is available right now")
+		return "", errors.New("no inbox folder is available right now")
 	}
 	if folder == "" {
-		return mounts[0].FS, mounts[0].Name, nil
+		return mounts[0].Name, nil
 	}
 	for _, m := range mounts {
 		if m.Name == folder {
-			return m.FS, m.Name, nil
+			return m.Name, nil
 		}
 	}
-	return nil, "", fmt.Errorf("the inbox folder %q is not available right now", folder)
+	return "", fmt.Errorf("the inbox folder %q is not available right now", folder)
 }
 
 // startReading puts an added document into the queue as being read, and
@@ -170,11 +170,8 @@ func (s *Server) startReading(user, rel string) int64 {
 // errNotPDF is returned for an upload that isn't a PDF.
 var errNotPDF = errors.New("only PDF documents can be added")
 
-// saveUpload writes one uploaded file into the inbox folder f (whose files
-// are listed under prefix) and returns its path in the queue. The file is
-// written under a hidden name first, which the watcher ignores, and only
-// then given its real name, so it is never read half-written; that name is
-// claimed first, so the watcher leaves the file to the caller.
+// saveUpload writes one uploaded file into the folder prefix of the inbox f
+// (see addFile) and returns its path in the queue.
 func (s *Server) saveUpload(ctx context.Context, user string, u *app.UserState, f storage.FS, prefix string, part *multipart.Part) (string, error) {
 	name := uploadName(part.FileName())
 	if name == "" {
@@ -190,9 +187,18 @@ func (s *Server) saveUpload(ctx context.Context, user string, u *app.UserState, 
 	if !bytes.Contains(head, []byte("%PDF-")) {
 		return "", errNotPDF
 	}
+	return s.addFile(ctx, user, u, f, prefix, name, br)
+}
 
-	tmp := fmt.Sprintf(".%s.docifier-upload-%d.tmp", name, time.Now().UnixNano())
-	if err := f.Write(ctx, tmp, br); err != nil {
+// addFile writes r as a new file called name, or a numbered variant of it
+// ("scan (2).pdf") if that is taken, into the folder dir of the inbox f,
+// whose paths are those the queue lists, and returns its path. The file is
+// written under a hidden name first, which the watcher ignores, and only
+// then given its real name, so it is never read half-written; that name is
+// claimed first, so the watcher leaves the file to the caller.
+func (s *Server) addFile(ctx context.Context, user string, u *app.UserState, f storage.FS, dir, name string, r io.Reader) (string, error) {
+	tmp := storage.Join(dir, fmt.Sprintf(".%s.docifier-upload-%d.tmp", name, time.Now().UnixNano()))
+	if err := f.Write(ctx, tmp, r); err != nil {
 		f.Remove(context.WithoutCancel(ctx), tmp)
 		if errors.Is(err, errTooLarge) {
 			return "", err
@@ -208,7 +214,7 @@ func (s *Server) saveUpload(ctx context.Context, user string, u *app.UserState, 
 		}
 		// Not a name the queue knows either: a filed document keeps the
 		// name it arrived under (Undo puts it back there).
-		rel := storage.Join(prefix, candidate)
+		rel := storage.Join(dir, candidate)
 		if status, err := s.App.DB.PendingStatus(user, rel); err != nil {
 			f.Remove(context.WithoutCancel(ctx), tmp)
 			return "", err
@@ -216,7 +222,7 @@ func (s *Server) saveUpload(ctx context.Context, user string, u *app.UserState, 
 			continue
 		}
 		u.Claim(rel)
-		err := f.Rename(ctx, tmp, candidate)
+		err := f.Rename(ctx, tmp, rel)
 		if err != nil {
 			u.Unclaim(rel)
 		}

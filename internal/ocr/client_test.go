@@ -275,3 +275,47 @@ func TestWaitingForTheSidecarEndsWithTheContext(t *testing.T) {
 		t.Fatalf("expected the context's error, got: %v", err)
 	}
 }
+
+func TestWaitsWhileTheSidecarIsBusyWithOtherPages(t *testing.T) {
+	// Still reading a call that timed out here: "busy" for longer than
+	// both the wait for an unavailable sidecar and the call's own timeout
+	// would allow.
+	busyUntil := time.Now().Add(150 * time.Millisecond)
+	var sawHeader bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawHeader = r.Header.Get("X-Reject-When-Busy") == "1"
+		if time.Now().Before(busyUntil) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"detail":"busy reading other pages"}`))
+			return
+		}
+		w.Write([]byte(`{"texts":["read"],"pages":[{"text":"read"}]}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL)
+	c.WaitFor, c.RetryEvery = 20*time.Millisecond, 10*time.Millisecond
+	got, err := c.RecognizeBatch(context.Background(), [][]byte{{1}})
+	if err != nil || len(got) != 1 || got[0] != "read" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	if !sawHeader {
+		t.Error("the request did not ask the sidecar to reject it while busy")
+	}
+}
+
+func TestWaitingWhileTheSidecarIsBusyEndsWithTheContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL)
+	c.RetryEvery = 10 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err := c.RecognizeBatch(ctx, [][]byte{{1}})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected the context's error, got: %v", err)
+	}
+}

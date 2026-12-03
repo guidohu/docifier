@@ -2,10 +2,12 @@ package review
 
 // Editing documents in the inbox before they are filed: deleting pages
 // (the empty backs of a duplex scan, say), turning pages scanned sideways or
-// upside down, and combining several scans into one document. The file in the inbox folder is changed in place, in one
-// step, and only if it is still the one that was read.
+// upside down, combining several scans into one document, and splitting one
+// scan of several letters in two. The file in the inbox folder is changed in
+// place, in one step, and only if it is still the one that was read.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +16,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	stdpath "path"
 	"path/filepath"
 	"slices"
 
@@ -312,4 +315,97 @@ func (s *Server) handleAPICombine(w http.ResponseWriter, r *http.Request) {
 	}
 	go s.App.Reprocess(context.Background(), user, target.SourcePath)
 	writeJSON(w, http.StatusOK, resp)
+}
+
+type splitRequest struct {
+	// At is the page (1-based) the second document starts with: pages
+	// before it stay, it and the ones after become the new document.
+	At int `json:"at"`
+}
+
+type splitResponse struct {
+	// ID is the first part: the document that was split, now being read
+	// again.
+	ID int64 `json:"id"`
+	// NewID and Path are the second part's queue item, being read, and its
+	// file in the inbox, next to the first ("scan (2).pdf").
+	NewID int64  `json:"newId"`
+	Path  string `json:"path"`
+}
+
+// handleAPISplit cuts a document of the inbox in two before page "at", for
+// a scan that holds more than one letter: the pages before it stay in its
+// file, the rest go into a new file next to it, and both are read again
+// for their own suggestion. Nothing is lost or doubled on failure: the new
+// file is taken away again if the old one can't be cut down.
+func (s *Server) handleAPISplit(w http.ResponseWriter, r *http.Request) {
+	user, u := s.userOf(r)
+	id, err := parseID(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	item, err := s.App.DB.PendingByID(user, id)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "not found")
+		return
+	}
+	var body splitRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.At == 0 {
+		writeJSONError(w, http.StatusBadRequest, `invalid request body: want {"at": 2}`)
+		return
+	}
+	if msg := editBlocked(item); msg != "" {
+		writeJSONError(w, http.StatusConflict, msg)
+		return
+	}
+	upload := u.Upload()
+	if upload == nil {
+		writeJSONError(w, http.StatusConflict, "the inbox folder is not available — check it in Settings")
+		return
+	}
+
+	ctx := r.Context()
+	data, before, err := readSource(ctx, upload, item.SourcePath)
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, "read the document: "+err.Error())
+		return
+	}
+	first, second, err := pdfdoc.Split(ctx, data, body.At)
+	switch {
+	case errors.Is(err, pdfdoc.ErrBadSplit):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	case err != nil:
+		writeJSONError(w, http.StatusUnprocessableEntity, "the document could not be split: "+err.Error())
+		return
+	}
+
+	dir := stdpath.Dir(item.SourcePath)
+	if dir == "." {
+		dir = ""
+	}
+	rel, err := s.addFile(ctx, user, u, upload, dir, stdpath.Base(item.SourcePath), bytes.NewReader(second))
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "save the second part: "+err.Error())
+		return
+	}
+	if err := storage.ReplaceIfUnchanged(ctx, upload, item.SourcePath, before, first); err != nil {
+		u.Unclaim(rel)
+		if rmErr := upload.Remove(context.WithoutCancel(ctx), rel); rmErr != nil {
+			log.Printf("split: take back %s: %v", rel, rmErr)
+		}
+		if errors.Is(err, storage.ErrChanged) {
+			writeJSONError(w, http.StatusConflict, "the file changed in the meantime — try again")
+			return
+		}
+		writeJSONError(w, http.StatusBadGateway, "save the first part: "+err.Error())
+		return
+	}
+
+	if _, err := s.App.DB.MarkProcessing(user, item.SourcePath); err != nil {
+		log.Printf("split: mark %s processing: %v", item.SourcePath, err)
+	}
+	go s.App.Reprocess(context.Background(), user, item.SourcePath)
+	writeJSON(w, http.StatusOK, splitResponse{ID: item.ID, NewID: s.startReading(user, rel), Path: rel})
 }

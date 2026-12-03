@@ -289,17 +289,36 @@ type answer struct {
 	body   []byte
 }
 
+// rejectWhenBusy is the header that asks the sidecar to answer 429 at once
+// while it is still reading another call's pages, instead of queueing this
+// one behind them with its timeout running. That happens after a call
+// timed out here: the sidecar can't stop reading it, and the next call
+// would wait for it there. Sidecars that predate the header queue it.
+const rejectWhenBusy = "X-Reject-When-Busy"
+
 // call POSTs body to path, each attempt bounded by timeout. While the
 // sidecar is unavailable (not answering, or 503: still loading its models,
 // or restarting — it does so every few hundred pages on a GPU, and when its
 // GPU stopped working) it waits and tries again, up to c.WaitFor, so
 // documents queued meanwhile are read once it is back instead of failing
-// one after another.
+// one after another. While it is busy with other pages (429) it waits as
+// long as ctx allows: the timeout is for reading these pages, and they
+// haven't been started yet.
 func (c *Client) call(ctx context.Context, path, contentType string, body []byte, timeout time.Duration) (answer, error) {
 	giveUp := time.Now().Add(c.WaitFor)
-	logged := false
+	loggedUnavailable, loggedBusy := false, false
 	for {
 		ans, err := c.callOnce(ctx, path, contentType, body, timeout)
+		if err == nil && ans.code == http.StatusTooManyRequests {
+			if !loggedBusy {
+				log.Printf("ocr service is still reading other pages; waiting for it")
+				loggedBusy = true
+			}
+			if err := c.pause(ctx); err != nil {
+				return answer{}, fmt.Errorf("wait for the ocr service: %w", err)
+			}
+			continue
+		}
 		if err == nil && ans.code == http.StatusServiceUnavailable {
 			err = unavailableError{fmt.Errorf("ocr service returned %s: %s", ans.status, detail(ans.body))}
 		}
@@ -310,15 +329,23 @@ func (c *Client) call(ctx context.Context, path, contentType string, body []byte
 		if !time.Now().Before(giveUp) {
 			return answer{}, err
 		}
-		if !logged {
+		if !loggedUnavailable {
 			log.Printf("%v; waiting for it (up to %s)", err, time.Until(giveUp).Round(time.Second))
-			logged = true
+			loggedUnavailable = true
 		}
-		select {
-		case <-ctx.Done():
+		if c.pause(ctx) != nil {
 			return answer{}, err
-		case <-time.After(c.RetryEvery):
 		}
+	}
+}
+
+// pause waits c.RetryEvery before call tries again, or until ctx ends.
+func (c *Client) pause(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(c.RetryEvery):
+		return nil
 	}
 }
 
@@ -338,6 +365,7 @@ func (c *Client) callOnce(ctx context.Context, path, contentType string, body []
 		return answer{}, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", contentType)
+	req.Header.Set(rejectWhenBusy, "1")
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {

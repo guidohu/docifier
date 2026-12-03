@@ -1,14 +1,15 @@
 <script setup>
 // The pages of a document in the inbox, as small thumbnails in a column
 // beside the PDF viewer (as in Preview or Acrobat): click one to go to it,
-// turn a page with its rotate buttons, delete it with its trash button.
-// Pages that look empty, such as the backs of single-sided letters scanned
+// turn a page with its rotate buttons, delete it with its trash button,
+// split the document in two with the scissors between two pages (for a scan
+// that holds more than one letter). Pages that look empty, such as the backs of single-sided letters scanned
 // in duplex, are marked "Blank" and can be deleted in one go. A document of
 // one page gets the column only to turn that page.
 import { computed, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import { fetchPendingPages, pendingPageUrl } from '../api.js'
-import { deletePages, rotatePages } from '../pageEdit.js'
+import { deletePages, rotatePages, splitDocument } from '../pageEdit.js'
 
 const props = defineProps({
   item: { type: Object, required: true },
@@ -59,6 +60,17 @@ async function rotate(n, degrees) {
     busy.value = false
   }
 }
+
+// Both parts are read again, so this document can't be edited for now.
+async function split(at) {
+  if (busy.value) return
+  busy.value = true
+  try {
+    if (await splitDocument(props.item, at, info.value.count)) emit('changed')
+  } finally {
+    busy.value = false
+  }
+}
 </script>
 
 <template>
@@ -78,6 +90,15 @@ async function rotate(n, degrees) {
     </div>
     <ol class="rail-pages">
       <li v-for="n in info.count" :key="n" class="rail-page" :class="{ current: n === current }">
+        <button
+          v-if="editable && n > 1"
+          type="button"
+          class="rail-split"
+          :disabled="busy"
+          :title="`Split here: pages ${n}–${info.count} become a new document`"
+          :aria-label="`Split into two documents before page ${n}`"
+          @click="split(n)"
+        ><span class="split-icon"><Icon name="scissors" :size="12" /></span></button>
         <button type="button" class="rail-thumb" :aria-label="`Go to page ${n}`" @click="emit('go', n)">
           <img :src="pendingPageUrl(item.id, n, { thumb: true, v: info.version })" alt="" loading="lazy" />
           <span v-if="blank.includes(n)" class="blank-tag">Blank</span>
@@ -156,6 +177,7 @@ async function rotate(n, degrees) {
 }
 
 .rail-page {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 0.15rem;
@@ -186,6 +208,57 @@ async function rotate(n, degrees) {
 .rail-thumb:hover {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent);
+}
+
+/* In the gap above a page: a dashed cut line with scissors, faint while the
+   pointer is over the column, clear when over the gap itself. */
+.rail-split {
+  position: absolute;
+  left: -0.3rem;
+  right: -0.3rem;
+  top: -0.275rem;
+  transform: translateY(-50%);
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 0.95rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+}
+
+.rail-split::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  border-top: 1px dashed currentColor;
+}
+
+.split-icon {
+  position: relative;
+  display: flex;
+  padding: 0 0.2rem;
+  background: var(--surface);
+}
+
+.rail-pages:hover .rail-split {
+  opacity: 0.45;
+}
+
+.rail-pages .rail-split:hover:not(:disabled),
+.rail-split:focus-visible {
+  opacity: 1;
+  color: var(--accent);
+}
+
+.rail-split:disabled {
+  cursor: default;
 }
 
 .blank-tag {
@@ -245,6 +318,10 @@ async function rotate(n, degrees) {
 @media (pointer: coarse) {
   .page-act {
     opacity: 1;
+  }
+
+  .rail-split {
+    opacity: 0.6;
   }
 }
 </style>
