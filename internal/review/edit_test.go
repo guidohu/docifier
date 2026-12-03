@@ -114,6 +114,62 @@ func TestDeletePagesRefusesDocumentsBeingRead(t *testing.T) {
 	}
 }
 
+func TestRotatePagesRewritesTheFileAndKeepsTheSuggestion(t *testing.T) {
+	e := newEnv(t)
+	id := e.scanPDF("scan.pdf", store.PendingItem{SuggestedFilename: "bill.pdf", ThumbnailPNG: []byte("old")}, "one", "two")
+	a := e.as(alice)
+	rotate := func(pages []int, degrees int) int {
+		return a.do("POST", "/api/pending/"+itoa(id)+"/rotate-pages", rotatePagesRequest{Pages: pages, Degrees: degrees}).Code
+	}
+
+	before := a.get("/api/pending/" + itoa(id) + "/pages").Body.String()
+	if code := rotate([]int{2}, 180); code != 204 {
+		t.Fatalf("rotate page 2: status %d", code)
+	}
+	if after := a.get("/api/pending/" + itoa(id) + "/pages").Body.String(); before == after {
+		t.Error("the pages' version should change with the file")
+	}
+	if got := e.pagesOf("scan.pdf"); strings.Join(got, ",") != "one,two" {
+		t.Errorf("pages = %v, want both, in order", got)
+	}
+	item, _ := e.srv.App.DB.PendingByID(alice, id)
+	if item.Status != "pending" || item.SuggestedFilename != "bill.pdf" {
+		t.Errorf("item = %s %q, want the suggestion kept", item.Status, item.SuggestedFilename)
+	}
+	if png, _ := e.srv.App.DB.PendingThumbnail(alice, id); string(png) != "old" {
+		t.Error("the thumbnail should stay while the first page does")
+	}
+
+	// Turning the first page redraws the thumbnail.
+	if code := rotate([]int{1}, -90); code != 204 {
+		t.Fatalf("rotate page 1: status %d", code)
+	}
+	if png, _ := e.srv.App.DB.PendingThumbnail(alice, id); !strings.HasPrefix(string(png), "\x89PNG") {
+		t.Error("the thumbnail should be redrawn from the turned first page")
+	}
+
+	for name, tc := range map[string]struct {
+		pages   []int
+		degrees int
+	}{
+		"no turn":         {[]int{1}, 0},
+		"not a quarter":   {[]int{1}, 45},
+		"past the end":    {[]int{3}, 90},
+		"no pages at all": {nil, 90},
+	} {
+		if code := rotate(tc.pages, tc.degrees); code != 400 {
+			t.Errorf("%s: status %d, want 400", name, code)
+		}
+	}
+
+	if _, err := e.srv.App.DB.MarkProcessing(alice, "scan.pdf"); err != nil {
+		t.Fatal(err)
+	}
+	if code := rotate([]int{1}, 90); code != 409 {
+		t.Errorf("while being read: status %d, want 409", code)
+	}
+}
+
 func TestCombineJoinsDocumentsIntoTheFirst(t *testing.T) {
 	e := newEnv(t)
 	a1 := e.scanPDF("a.pdf", store.PendingItem{SuggestedFilename: "a.pdf"}, "a1", "a2")

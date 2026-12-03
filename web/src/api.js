@@ -102,6 +102,12 @@ export function deletePendingPages(id, pages) {
   return request(`/api/pending/${id}/delete-pages`, { method: 'POST', body: JSON.stringify({ pages }) })
 }
 
+// Turns pages (1-based) of a document in the inbox clockwise by degrees (90,
+// 180, 270; -90 for counterclockwise); its suggestion stays.
+export function rotatePendingPages(id, pages, degrees) {
+  return request(`/api/pending/${id}/rotate-pages`, { method: 'POST', body: JSON.stringify({ pages, degrees }) })
+}
+
 // Joins documents into the first of them, their pages in the order given; it
 // is then read again. Resolves to { id, failed, error }.
 export function combinePending(ids) {
@@ -168,8 +174,10 @@ export function purgeIndex() {
   return request('/api/archive/purge', { method: 'POST' })
 }
 
-export function thumbnailUrl(id) {
-  return `/thumbnail/${id}`
+// v changes after the document was edited, so the browser doesn't show the
+// thumbnail it has cached from before.
+export function thumbnailUrl(id, v = 0) {
+  return `/thumbnail/${id}${v ? `?v=${v}` : ''}`
 }
 
 export function fetchSettings() {

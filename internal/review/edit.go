@@ -1,8 +1,8 @@
 package review
 
 // Editing documents in the inbox before they are filed: deleting pages
-// (the empty backs of a duplex scan, say) and combining several scans into
-// one document. The file in the inbox folder is changed in place, in one
+// (the empty backs of a duplex scan, say), turning pages scanned sideways or
+// upside down, and combining several scans into one document. The file in the inbox folder is changed in place, in one
 // step, and only if it is still the one that was read.
 
 import (
@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"docifier/internal/pdfdoc"
 	"docifier/internal/storage"
@@ -69,31 +70,72 @@ func readSource(ctx context.Context, upload storage.FS, rel string) ([]byte, sto
 	return data, e, nil
 }
 
+// pageEdit is the body of a request that changes some pages of a document.
+type pageEdit interface {
+	// pageList is the pages it changes (1-based).
+	pageList() []int
+	// apply makes the change to the PDF in data.
+	apply(ctx context.Context, data []byte) ([]byte, error)
+}
+
 type deletePagesRequest struct {
 	Pages []int `json:"pages"` // 1-based
+}
+
+func (b *deletePagesRequest) pageList() []int { return b.Pages }
+
+func (b *deletePagesRequest) apply(ctx context.Context, data []byte) ([]byte, error) {
+	return pdfdoc.RemovePages(ctx, data, b.Pages)
 }
 
 // handleAPIDeletePages deletes pages from a document in the inbox. Its
 // suggestion stays (an empty page changes nothing about where it goes); the
 // list thumbnail is redrawn when the first page went.
 func (s *Server) handleAPIDeletePages(w http.ResponseWriter, r *http.Request) {
+	s.editPages(w, r, &deletePagesRequest{}, `{"pages": [1, ...]}`, "deleted")
+}
+
+type rotatePagesRequest struct {
+	Pages []int `json:"pages"` // 1-based
+	// Degrees clockwise: 90, 180 or 270 (-90 for counterclockwise).
+	Degrees int `json:"degrees"`
+}
+
+func (b *rotatePagesRequest) pageList() []int { return b.Pages }
+
+func (b *rotatePagesRequest) apply(ctx context.Context, data []byte) ([]byte, error) {
+	return pdfdoc.RotatePages(ctx, data, b.Pages, b.Degrees)
+}
+
+// handleAPIRotatePages turns pages of a document in the inbox, such as a
+// page scanned upside down. Its suggestion stays, as when deleting pages;
+// the list thumbnail is redrawn when the first page turned.
+func (s *Server) handleAPIRotatePages(w http.ResponseWriter, r *http.Request) {
+	s.editPages(w, r, &rotatePagesRequest{}, `{"pages": [1, ...], "degrees": 90}`, "rotated")
+}
+
+// editPages changes pages of the document of queue item {id} in place, as
+// the request body (decoded into body; usage is what it should look like)
+// says, and redraws the item's list thumbnail when page 1 was among them.
+// done says what happens to the pages, for error messages ("deleted"). It
+// writes the response: 204 once the file is saved.
+func (s *Server) editPages(w http.ResponseWriter, r *http.Request, body pageEdit, usage, done string) {
 	user, u := s.userOf(r)
 	id, err := parseID(r.PathValue("id"))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	db := s.App.DB
-	item, err := db.PendingByID(user, id)
+	item, err := s.App.DB.PendingByID(user, id)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "not found")
 		return
 	}
-	var body deletePagesRequest
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Pages) == 0 {
-		writeJSONError(w, http.StatusBadRequest, `invalid request body: want {"pages": [1, ...]}`)
+	if err := json.NewDecoder(r.Body).Decode(body); err != nil || len(body.pageList()) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid request body: want "+usage)
 		return
 	}
+	pages := body.pageList()
 	if msg := editBlocked(item); msg != "" {
 		writeJSONError(w, http.StatusConflict, msg)
 		return
@@ -110,16 +152,16 @@ func (s *Server) handleAPIDeletePages(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "read the document: "+err.Error())
 		return
 	}
-	edited, err := pdfdoc.RemovePages(ctx, data, body.Pages)
+	edited, err := body.apply(ctx, data)
 	switch {
 	case errors.Is(err, pdfdoc.ErrNoPagesLeft):
 		writeJSONError(w, http.StatusBadRequest, "a document needs at least one page — to get rid of all of it, delete the document")
 		return
-	case errors.Is(err, pdfdoc.ErrNoSuchPage):
+	case errors.Is(err, pdfdoc.ErrNoSuchPage), errors.Is(err, pdfdoc.ErrBadRotation):
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	case err != nil:
-		writeJSONError(w, http.StatusUnprocessableEntity, "the pages could not be deleted: "+err.Error())
+		writeJSONError(w, http.StatusUnprocessableEntity, "the pages could not be "+done+": "+err.Error())
 		return
 	}
 	if err := storage.ReplaceIfUnchanged(ctx, upload, item.SourcePath, before, edited); err != nil {
@@ -131,13 +173,9 @@ func (s *Server) handleAPIDeletePages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	firstGone := false
-	for _, p := range body.Pages {
-		firstGone = firstGone || p == 1
-	}
-	if firstGone {
+	if slices.Contains(pages, 1) {
 		if err := s.redrawThumbnail(user, id, edited); err != nil {
-			log.Printf("thumbnail of pending %d after deleting pages: %v", id, err)
+			log.Printf("thumbnail of pending %d after its pages were %s: %v", id, done, err)
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -275,4 +313,3 @@ func (s *Server) handleAPICombine(w http.ResponseWriter, r *http.Request) {
 	go s.App.Reprocess(context.Background(), user, target.SourcePath)
 	writeJSON(w, http.StatusOK, resp)
 }
-

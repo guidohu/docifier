@@ -238,6 +238,7 @@ func TestUsersCannotTouchEachOthersItems(t *testing.T) {
 		{"GET", "/api/pending/" + itoa(id) + "/pages"},
 		{"GET", "/api/pending/" + itoa(id) + "/pages/1"},
 		{"POST", "/api/pending/" + itoa(id) + "/delete-pages"},
+		{"POST", "/api/pending/" + itoa(id) + "/rotate-pages"},
 		{"GET", "/thumbnail/" + itoa(id)},
 		{"POST", "/api/pending/" + itoa(id) + "/reject"},
 		{"POST", "/api/pending/" + itoa(id) + "/retry"},

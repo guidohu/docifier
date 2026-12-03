@@ -5,7 +5,7 @@
 import { ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import { fetchPendingPages, pendingPageUrl } from '../api.js'
-import { deletePages } from '../pageEdit.js'
+import { deletePages, rotatePages } from '../pageEdit.js'
 
 const props = defineProps({
   id: { type: Number, required: true },
@@ -13,7 +13,7 @@ const props = defineProps({
   teaser: { type: Boolean, default: false },
   // Bumped by the caller whenever the document changed.
   version: { type: Number, default: 0 },
-  // With the queue item: each page gets a button to delete it.
+  // With the queue item: each page gets buttons to turn it and delete it.
   item: { type: Object, default: null },
 })
 const emit = defineEmits(['changed', 'reprocess'])
@@ -52,6 +52,16 @@ async function remove(n) {
     busy.value = false
   }
 }
+
+async function rotate(n, degrees) {
+  if (busy.value || !props.item) return
+  busy.value = true
+  try {
+    if (await rotatePages(props.item, [n], degrees, { onSuggestAgain: () => emit('reprocess') })) emit('changed', n)
+  } finally {
+    busy.value = false
+  }
+}
 </script>
 
 <template>
@@ -72,16 +82,32 @@ async function remove(n) {
       <div v-if="!count" class="page page-loading" />
       <figure v-for="n in count" :key="n" class="page">
         <img :src="pendingPageUrl(id, n, { v: fileVersion })" :alt="`Page ${n} of ${count}`" :loading="n > 1 ? 'lazy' : 'eager'" />
-        <figcaption v-if="count > 1" class="faint">
-          {{ n }} / {{ count }}<span v-if="blank.includes(n)" class="blank-tag">Blank</span>
-          <button
-            v-if="item"
-            type="button"
-            class="btn btn-ghost btn-sm page-del"
-            :disabled="busy"
-            :aria-label="`Delete page ${n}`"
-            @click="remove(n)"
-          ><Icon name="trash" :size="13" /> Delete page</button>
+        <figcaption v-if="count > 1 || item" class="faint">
+          <template v-if="count > 1">{{ n }} / {{ count }}</template><span v-if="blank.includes(n)" class="blank-tag">Blank</span>
+          <template v-if="item">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm btn-icon page-act"
+              :disabled="busy"
+              :aria-label="`Turn page ${n} left`"
+              @click="rotate(n, -90)"
+            ><Icon name="rotate-ccw" :size="15" /></button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm btn-icon page-act"
+              :disabled="busy"
+              :aria-label="`Turn page ${n} right`"
+              @click="rotate(n, 90)"
+            ><Icon name="rotate-cw" :size="15" /></button>
+            <button
+              v-if="count > 1"
+              type="button"
+              class="btn btn-ghost btn-sm page-act page-del"
+              :disabled="busy"
+              :aria-label="`Delete page ${n}`"
+              @click="remove(n)"
+            ><Icon name="trash" :size="13" /> Delete page</button>
+          </template>
         </figcaption>
       </figure>
     </template>
@@ -136,7 +162,7 @@ figcaption {
   font-weight: 650;
 }
 
-.page-del {
+.page-act {
   font-size: 0.75rem;
   color: var(--text-muted);
 }

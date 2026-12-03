@@ -26,35 +26,73 @@ func editConfig() *model.Configuration {
 	return model.NewStatelessConfiguration()
 }
 
+// ErrBadRotation is returned for a rotation that isn't a quarter turn or a
+// multiple of one, or that leaves the pages as they are (a full turn).
+var ErrBadRotation = errors.New("pages can be turned by 90, 180 or 270 degrees")
+
+// selectPages checks that pages (1-based) are pages of the PDF in data and
+// returns how many pages it has and the distinct ones, as pdfcpu selects
+// them.
+func selectPages(ctx context.Context, data []byte, pages []int, conf *model.Configuration) (int, []string, error) {
+	n, err := api.PageCount(ctx, bytes.NewReader(data), conf)
+	if err != nil {
+		return 0, nil, fmt.Errorf("read pdf: %w", err)
+	}
+	seen := map[int]bool{}
+	sel := []string{}
+	for _, p := range pages {
+		if p < 1 || p > n {
+			return 0, nil, fmt.Errorf("page %d of %d: %w", p, n, ErrNoSuchPage)
+		}
+		if !seen[p] {
+			seen[p] = true
+			sel = append(sel, strconv.Itoa(p))
+		}
+	}
+	sort.Strings(sel)
+	return n, sel, nil
+}
+
 // RemovePages returns the PDF in data without the given pages (1-based).
 // Pages past the end are an error, and so is removing every page.
 func RemovePages(ctx context.Context, data []byte, pages []int) ([]byte, error) {
 	conf := editConfig()
-	n, err := api.PageCount(ctx, bytes.NewReader(data), conf)
+	n, sel, err := selectPages(ctx, data, pages, conf)
 	if err != nil {
-		return nil, fmt.Errorf("read pdf: %w", err)
+		return nil, err
 	}
-	drop := map[int]bool{}
-	for _, p := range pages {
-		if p < 1 || p > n {
-			return nil, fmt.Errorf("page %d of %d: %w", p, n, ErrNoSuchPage)
-		}
-		drop[p] = true
-	}
-	if len(drop) == 0 {
+	if len(sel) == 0 {
 		return data, nil
 	}
-	if len(drop) >= n {
+	if len(sel) >= n {
 		return nil, ErrNoPagesLeft
 	}
-	sel := make([]string, 0, len(drop))
-	for p := range drop {
-		sel = append(sel, strconv.Itoa(p))
-	}
-	sort.Strings(sel)
 	var out bytes.Buffer
 	if err := api.RemovePages(ctx, bytes.NewReader(data), &out, sel, conf); err != nil {
 		return nil, fmt.Errorf("remove pages: %w", err)
+	}
+	return out.Bytes(), nil
+}
+
+// RotatePages returns the PDF in data with the given pages (1-based) turned
+// clockwise by degrees, a multiple of 90 (negative: counterclockwise). Only
+// the pages' /Rotate entry changes: their content, a text layer included,
+// turns with them, untouched.
+func RotatePages(ctx context.Context, data []byte, pages []int, degrees int) ([]byte, error) {
+	if degrees%90 != 0 || degrees%360 == 0 {
+		return nil, ErrBadRotation
+	}
+	conf := editConfig()
+	_, sel, err := selectPages(ctx, data, pages, conf)
+	if err != nil {
+		return nil, err
+	}
+	if len(sel) == 0 {
+		return data, nil
+	}
+	var out bytes.Buffer
+	if err := api.Rotate(ctx, bytes.NewReader(data), &out, degrees%360, sel, conf); err != nil {
+		return nil, fmt.Errorf("rotate pages: %w", err)
 	}
 	return out.Bytes(), nil
 }

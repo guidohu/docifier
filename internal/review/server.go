@@ -58,6 +58,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/pending/{id}/pages", s.handleAPIPendingPages)
 	mux.HandleFunc("GET /api/pending/{id}/pages/{page}", s.handleAPIPendingPage)
 	mux.HandleFunc("POST /api/pending/{id}/delete-pages", s.handleAPIDeletePages)
+	mux.HandleFunc("POST /api/pending/{id}/rotate-pages", s.handleAPIRotatePages)
 	mux.HandleFunc("POST /api/pending/combine", s.handleAPICombine)
 	mux.HandleFunc("POST "+uploadPath, s.handleAPIUpload)
 	mux.HandleFunc("GET /api/archive/status", s.handleAPIArchiveStatus)

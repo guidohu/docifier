@@ -3,10 +3,13 @@ package pdfdoc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gen2brain/go-fitz"
 
 	"docifier/internal/pdfdoc/pdftest"
 )
@@ -50,6 +53,71 @@ func TestRemovePagesKeepsTheOthersInOrder(t *testing.T) {
 	}
 	for _, p := range []int{0, 5} {
 		if _, err := RemovePages(ctx, data, []int{p}); !errors.Is(err, ErrNoSuchPage) {
+			t.Errorf("page %d: err = %v, want ErrNoSuchPage", p, err)
+		}
+	}
+}
+
+// landscape reports, per page, whether MuPDF shows it wider than tall
+// (rotation applied): the test PDFs are A4 portrait, so a page turned a
+// quarter turn is landscape.
+func landscape(t *testing.T, data []byte) []bool {
+	t.Helper()
+	doc, err := fitz.New(writePDF(t, data))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer doc.Close()
+	out := make([]bool, doc.NumPage())
+	for i := range out {
+		b, err := doc.Bound(i)
+		if err != nil {
+			t.Fatalf("bounds of page %d: %v", i+1, err)
+		}
+		out[i] = b.Dx() > b.Dy()
+	}
+	return out
+}
+
+func TestRotatePagesTurnsOnlyThoseAndAddsUp(t *testing.T) {
+	ctx := context.Background()
+	data := pdftest.Build("one", "two", "three")
+
+	out, err := RotatePages(ctx, data, []int{2, 3, 2}, 90)
+	if err != nil {
+		t.Fatalf("RotatePages: %v", err)
+	}
+	if got := fmt.Sprint(landscape(t, out)); got != "[false true true]" {
+		t.Errorf("landscape = %s, want [false true true]", got)
+	}
+	// The pages, and their text, stay as they were.
+	if got := pageTexts(t, out); strings.Join(got, ",") != "one,two,three" {
+		t.Errorf("pages = %v, want [one two three]", got)
+	}
+
+	// Turning back the other way, and on past the start, adds up.
+	back, err := RotatePages(ctx, out, []int{2, 3}, -90)
+	if err != nil {
+		t.Fatalf("rotate back: %v", err)
+	}
+	if got := fmt.Sprint(landscape(t, back)); got != "[false false false]" {
+		t.Errorf("after turning back, landscape = %s, want all portrait", got)
+	}
+	ccw, err := RotatePages(ctx, back, []int{1}, -90)
+	if err != nil {
+		t.Fatalf("rotate counterclockwise: %v", err)
+	}
+	if got := fmt.Sprint(landscape(t, ccw)); got != "[true false false]" {
+		t.Errorf("counterclockwise from upright: landscape = %s, want [true false false]", got)
+	}
+
+	for _, deg := range []int{0, 45, 360, -720} {
+		if _, err := RotatePages(ctx, data, []int{1}, deg); !errors.Is(err, ErrBadRotation) {
+			t.Errorf("%d degrees: err = %v, want ErrBadRotation", deg, err)
+		}
+	}
+	for _, p := range []int{0, 4} {
+		if _, err := RotatePages(ctx, data, []int{p}, 90); !errors.Is(err, ErrNoSuchPage) {
 			t.Errorf("page %d: err = %v, want ErrNoSuchPage", p, err)
 		}
 	}

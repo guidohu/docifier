@@ -1,13 +1,14 @@
 <script setup>
 // The pages of a document in the inbox, as small thumbnails in a column
 // beside the PDF viewer (as in Preview or Acrobat): click one to go to it,
-// delete a page with its trash button. Pages that look empty, such as the
-// backs of single-sided letters scanned in duplex, are marked "Blank" and
-// can be deleted in one go. Only shown for documents of two pages or more.
+// turn a page with its rotate buttons, delete it with its trash button.
+// Pages that look empty, such as the backs of single-sided letters scanned
+// in duplex, are marked "Blank" and can be deleted in one go. A document of
+// one page gets the column only to turn that page.
 import { computed, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import { fetchPendingPages, pendingPageUrl } from '../api.js'
-import { deletePages } from '../pageEdit.js'
+import { deletePages, rotatePages } from '../pageEdit.js'
 
 const props = defineProps({
   item: { type: Object, required: true },
@@ -47,12 +48,23 @@ async function remove(pages) {
     busy.value = false
   }
 }
+
+// The pages keep their numbers, so the viewer stays on the page turned.
+async function rotate(n, degrees) {
+  if (busy.value) return
+  busy.value = true
+  try {
+    if (await rotatePages(props.item, [n], degrees, { onSuggestAgain: () => emit('reprocess') })) emit('changed', n)
+  } finally {
+    busy.value = false
+  }
+}
 </script>
 
 <template>
-  <nav v-if="info.count > 1" class="page-rail" aria-label="Pages">
+  <nav v-if="info.count > 1 || (editable && info.count === 1)" class="page-rail" aria-label="Pages">
     <div class="rail-head">
-      <span class="faint">{{ info.count }} pages</span>
+      <span class="faint">{{ info.count === 1 ? '1 page' : `${info.count} pages` }}</span>
       <button
         v-if="editable && deletableBlank.length"
         type="button"
@@ -72,15 +84,33 @@ async function remove(pages) {
         </button>
         <span class="rail-foot">
           <span class="page-no">{{ n }}</span>
-          <button
-            v-if="editable"
-            type="button"
-            class="btn btn-ghost btn-sm btn-icon page-del"
-            :disabled="busy"
-            :title="`Delete page ${n}`"
-            :aria-label="`Delete page ${n}`"
-            @click="remove([n])"
-          ><Icon name="trash" :size="13" /></button>
+          <span v-if="editable" class="page-acts">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm btn-icon page-act"
+              :disabled="busy"
+              :title="`Turn page ${n} left`"
+              :aria-label="`Turn page ${n} left`"
+              @click="rotate(n, -90)"
+            ><Icon name="rotate-ccw" :size="13" /></button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm btn-icon page-act"
+              :disabled="busy"
+              :title="`Turn page ${n} right`"
+              :aria-label="`Turn page ${n} right`"
+              @click="rotate(n, 90)"
+            ><Icon name="rotate-cw" :size="13" /></button>
+            <button
+              v-if="info.count > 1"
+              type="button"
+              class="btn btn-ghost btn-sm btn-icon page-act page-del"
+              :disabled="busy"
+              :title="`Delete page ${n}`"
+              :aria-label="`Delete page ${n}`"
+              @click="remove([n])"
+            ><Icon name="trash" :size="13" /></button>
+          </span>
         </span>
       </li>
     </ol>
@@ -184,15 +214,28 @@ async function remove(pages) {
   padding-left: 0.15rem;
 }
 
+.page-acts {
+  display: flex;
+}
+
 /* Out of the way until wanted; always there on touch screens. */
-.page-del {
+.page-act {
   opacity: 0;
   color: var(--text-muted);
 }
 
-.rail-page:hover .page-del,
-.page-del:focus-visible {
+/* Three of them beside the page number, in the narrow column. */
+.rail-foot .page-act {
+  width: 1.5rem;
+}
+
+.rail-page:hover .page-act,
+.page-act:focus-visible {
   opacity: 1;
+}
+
+.page-act:hover:not(:disabled) {
+  color: var(--text);
 }
 
 .page-del:hover:not(:disabled) {
@@ -200,7 +243,7 @@ async function remove(pages) {
 }
 
 @media (pointer: coarse) {
-  .page-del {
+  .page-act {
     opacity: 1;
   }
 }

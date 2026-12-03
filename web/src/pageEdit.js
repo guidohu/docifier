@@ -1,12 +1,29 @@
-// Deleting pages from a document in the inbox, the same way from wherever
-// it is offered (the page thumbnails beside the document, the page images
-// on a phone): ask first, then say what happened.
-import { deletePendingPages, retryPending } from './api.js'
+// Changing the pages of a document in the inbox — deleting or turning them —
+// the same way from wherever it is offered (the page thumbnails beside the
+// document, the page images on a phone).
+import { deletePendingPages, retryPending, rotatePendingPages } from './api.js'
 import { confirmDialog, toast } from './ui.js'
 
-// pages are 1-based; blank lists the pages that look empty. onSuggestAgain
-// runs after the user asks for a new suggestion from the toast. Resolves to
-// true once the pages are deleted.
+// A toast action that asks for a new suggestion, for a document that has one
+// (the change may matter for where it goes); null otherwise.
+function suggestAgainAction(item, onSuggestAgain) {
+  if (item.kind !== 'pending') return null
+  return {
+    label: 'Suggest again',
+    run: async () => {
+      try {
+        await retryPending(item.id)
+        onSuggestAgain?.()
+      } catch (e) {
+        toast(e.message || "Couldn't start it again.", { tone: 'error' })
+      }
+    },
+  }
+}
+
+// Deletes pages, after asking. pages are 1-based; blank lists the pages that
+// look empty. onSuggestAgain runs after the user asks for a new suggestion
+// from the toast. Resolves to true once the pages are deleted.
 export async function deletePages(item, pages, { blank = [], onSuggestAgain } = {}) {
   const list = [...new Set(pages)].sort((a, b) => a - b)
   if (!list.length) return false
@@ -31,23 +48,27 @@ export async function deletePages(item, pages, { blank = [], onSuggestAgain } = 
     toast(e.message || "Couldn't delete the page.", { tone: 'error' })
     return false
   }
-  const message = one ? 'Page deleted.' : `${list.length} pages deleted.`
-  const offerSuggest = !allBlank && item.kind === 'pending'
-  toast(message, {
+  toast(one ? 'Page deleted.' : `${list.length} pages deleted.`, {
     tone: 'info',
-    action: offerSuggest
-      ? {
-          label: 'Suggest again',
-          run: async () => {
-            try {
-              await retryPending(item.id)
-              onSuggestAgain?.()
-            } catch (e) {
-              toast(e.message || "Couldn't start it again.", { tone: 'error' })
-            }
-          },
-        }
-      : null,
+    action: allBlank ? null : suggestAgainAction(item, onSuggestAgain),
   })
+  return true
+}
+
+// Turns pages (1-based) by degrees clockwise (-90: counterclockwise), at once:
+// turning it back undoes it. A page that was sideways or upside down when it
+// was read may have been read badly, so a document with a suggestion gets
+// the offer to suggest again. Resolves to true once the pages are turned.
+export async function rotatePages(item, pages, degrees, { onSuggestAgain } = {}) {
+  const list = [...new Set(pages)].sort((a, b) => a - b)
+  if (!list.length) return false
+  try {
+    await rotatePendingPages(item.id, list, degrees)
+  } catch (e) {
+    toast(e.message || "Couldn't turn the page.", { tone: 'error' })
+    return false
+  }
+  const action = suggestAgainAction(item, onSuggestAgain)
+  if (action) toast(list.length === 1 ? `Page ${list[0]} turned.` : `${list.length} pages turned.`, { tone: 'info', action })
   return true
 }

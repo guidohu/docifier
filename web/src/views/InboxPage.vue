@@ -85,9 +85,16 @@ function label(it) {
 
 // --- the document shown, and editing it ---
 
-// Bumped whenever the selected document's file changed (pages deleted,
-// documents combined), so the viewer and page thumbnails load it again.
+// Bumped whenever the selected document's file changed (pages deleted or
+// turned, documents combined), so the viewer and page thumbnails load it
+// again.
 const docVersion = ref(0)
+// Per document, bumped whenever its file changed, so its thumbnail in the
+// list isn't taken from the browser's cache.
+const thumbVersions = ref({})
+function bumpThumb(id) {
+  thumbVersions.value = { ...thumbVersions.value, [id]: (thumbVersions.value[id] ?? 0) + 1 }
+}
 // The page to show in the PDF viewer, after a click on its thumbnail.
 const docPage = ref(null)
 watch(selectedId, () => (docPage.value = null))
@@ -99,9 +106,12 @@ function frameSrc(id) {
   return pendingFileUrl(id) + (docPage.value ? `#page=${docPage.value}` : '')
 }
 
-function onDocChanged() {
+// page: the page to stay on (after turning it); otherwise back to the start,
+// as pages may have gone.
+function onDocChanged(page = null) {
   docVersion.value++
-  docPage.value = null
+  docPage.value = typeof page === 'number' ? page : null
+  if (selected.value) bumpThumb(selected.value.id)
   load()
 }
 
@@ -144,6 +154,15 @@ function toggleCheck(it, e) {
 function toggleAll() {
   if (allChecked.value) clearChecks()
   else setChecked(ordered.value.map((i) => i.id), true)
+}
+
+// A click on a row's checkbox. Not prevented: the browser would put the box
+// back as it was after Vue had already ticked it, leaving the tick out of
+// step with the row. The box is set to the resulting state instead (a
+// Shift-click range can leave it checked where the browser just unchecked it).
+function onCheckClick(it, e) {
+  toggleCheck(it, e)
+  e.target.checked = checked.value.has(it.id)
 }
 
 // ⌘/Ctrl-click checks a row, Shift-click a range; a plain click shows it.
@@ -296,6 +315,7 @@ async function combine() {
     await load()
     selectedId.value = res.id
     docVersion.value++
+    bumpThumb(res.id)
     if (res.failed) toast(res.error, { tone: 'error' })
     else toast(`Combined into ${fileName(items[0].sourcePath)}. Reading it again…`, { tone: 'success' })
   } catch (e) {
@@ -873,10 +893,10 @@ onUnmounted(() => {
               :checked="checked.has(it.id)"
               :aria-label="`Select ${label(it)}`"
               :title="`Select (x) — ${isMac ? '⌘' : 'Ctrl'}-click or Shift-click a row also selects`"
-              @click.stop.prevent="toggleCheck(it, $event)"
+              @click.stop="onCheckClick(it, $event)"
             />
             <span class="thumb">
-              <img v-if="it.kind !== 'processing'" :src="thumbnailUrl(it.id)" alt="" loading="lazy" @error="$event.target.style.display = 'none'" />
+              <img v-if="it.kind !== 'processing'" :src="thumbnailUrl(it.id, thumbVersions[it.id])" alt="" loading="lazy" @error="$event.target.style.display = 'none'" />
               <Icon name="file" :size="18" />
             </span>
             <span class="row-main">
