@@ -11,24 +11,48 @@ ARG TORCH_VARIANT=cpu
 FROM python:3.11-slim AS base-cpu
 ENV TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
 
-# Ubuntu rather than Debian: Intel publishes current GPU drivers (needed for
-# recent integrated GPUs such as Arrow Lake's Arc 140T) for Ubuntu, in the
-# PPA that Intel's client GPU documentation points to.
+# Ubuntu rather than Debian: Intel builds its current GPU drivers (needed for
+# recent integrated GPUs such as Arrow Lake's Arc 140T) against Ubuntu.
 FROM ubuntu:24.04 AS base-xpu
-# The Launchpad PPA intermittently answers 503 for single files; apt's default
-# of 3 retries isn't always enough. Retries back off exponentially (capped at
-# 30 s), so 10 rides out a few minutes of flakiness. Applies to the apt-get
-# update run by add-apt-repository too.
-RUN echo 'Acquire::Retries "10";' > /etc/apt/apt.conf.d/80-retries \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates gpg-agent software-properties-common \
-    && add-apt-repository -y ppa:kobuk-team/intel-graphics \
-    && apt-get install -y --no-install-recommends \
-        libze1 libze-intel-gpu1 intel-opencl-icd \
-        python3 python3-venv \
-    && apt-get purge -y software-properties-common gpg-agent \
+# Intel's GPU user-space driver, as the .deb packages Intel attaches to its
+# GitHub releases, pinned by version and sha256. (Not the kobuk-team Launchpad
+# PPA: its package downloads went down with 503s for hours and broke CI.)
+# Their remaining dependencies (ocl-icd-libopencl1, libzstd1, ...) come from
+# Ubuntu.
+#
+# To update: take the newest compute-runtime release
+# (https://github.com/intel/compute-runtime/releases); its notes name the
+# intel-graphics-compiler (IGC) release it was built with, and its wwNN.sum
+# lists the sha256 sums of its own packages. Take IGC's from that release's
+# page and libze1 (the Level Zero loader, +u24.04 build) from
+# https://github.com/oneapi-src/level-zero/releases.
+WORKDIR /tmp/intel-gpu
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && cr=https://github.com/intel/compute-runtime/releases/download/26.44.40734.8 \
+    && igc=https://github.com/intel/intel-graphics-compiler/releases/download/v2.43.9 \
+    && lz=https://github.com/oneapi-src/level-zero/releases/download/v1.36.0 \
+    && for url in \
+        "$cr/libze-intel-gpu1_26.44.40734.8-0_amd64.deb" \
+        "$cr/intel-opencl-icd_26.44.40734.8-0_amd64.deb" \
+        "$cr/libigdgmm12_22.10.2_amd64.deb" \
+        "$igc/intel-igc-core-2_2.43.9+23453_amd64.deb" \
+        "$igc/intel-igc-opencl-2_2.43.9+23453_amd64.deb" \
+        "$lz/libze1_1.36.0+u24.04_amd64.deb"; \
+       do curl -fsSL --retry 5 --retry-all-errors -O "$url" || exit 1; done \
+    && printf '%s  %s\n' \
+        9e0a335ffeee6d38974b275d074ef2a95c48ddddbd507af810418857278e8142 libze-intel-gpu1_26.44.40734.8-0_amd64.deb \
+        9d54a23957cb695a9602d389e70d124b3734331a732e7e20074bb6894e221d22 intel-opencl-icd_26.44.40734.8-0_amd64.deb \
+        053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d libigdgmm12_22.10.2_amd64.deb \
+        552916f771d8ec69a04e88f7c5a760f29c9cb2302dbf721ebde2144eae94817f intel-igc-core-2_2.43.9+23453_amd64.deb \
+        aec09bf2e1f30f6bfb79597a42b3f7d9935c5835c5cfbf863f28ceff48fc88d6 intel-igc-opencl-2_2.43.9+23453_amd64.deb \
+        28ad4a3ac9dd429265729eb935e33300ba6ca4212f8b24b36b14339d83b9c33f libze1_1.36.0+u24.04_amd64.deb \
+        | sha256sum -c - \
+    && apt-get install -y --no-install-recommends ./*.deb python3 python3-venv \
+    && apt-get purge -y curl \
     && apt-get autoremove -y \
-    && rm -rf /var/lib/apt/lists/*
+    && cd / && rm -rf /tmp/intel-gpu /var/lib/apt/lists/*
+WORKDIR /
 # Ubuntu's Python refuses system-wide pip installs (PEP 668).
 RUN python3 -m venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH \
