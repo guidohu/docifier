@@ -15,7 +15,12 @@ ENV TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
 # recent integrated GPUs such as Arrow Lake's Arc 140T) for Ubuntu, in the
 # PPA that Intel's client GPU documentation points to.
 FROM ubuntu:24.04 AS base-xpu
-RUN apt-get update \
+# The Launchpad PPA intermittently answers 503 for single files; apt's default
+# of 3 retries isn't always enough. Retries back off exponentially (capped at
+# 30 s), so 10 rides out a few minutes of flakiness. Applies to the apt-get
+# update run by add-apt-repository too.
+RUN echo 'Acquire::Retries "10";' > /etc/apt/apt.conf.d/80-retries \
+    && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates gpg-agent software-properties-common \
     && add-apt-repository -y ppa:kobuk-team/intel-graphics \
     && apt-get install -y --no-install-recommends \
