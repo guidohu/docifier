@@ -633,6 +633,23 @@ async function reprocessAll() {
   }
 }
 
+// Starts reading every document that failed again. Each retry only queues
+// the work, so the server still reads them one after another.
+const retryingAll = ref(false)
+async function retryAllFailed() {
+  const items = errored.value.filter((it) => !busyIds.value.has(it.id))
+  if (!items.length) return
+  retryingAll.value = true
+  try {
+    const results = await Promise.allSettled(items.map((it) => retryPending(it.id)))
+    const failed = results.filter((r) => r.status === 'rejected').length
+    if (failed) toast(`${failed} of ${items.length} couldn't be started again.`, { tone: 'error' })
+    await load()
+  } finally {
+    retryingAll.value = false
+  }
+}
+
 // --- keyboard ---
 
 function typingIn(el) {
@@ -874,7 +891,21 @@ onUnmounted(() => {
         tabindex="-1"
       >
         <template v-for="g in groups" :key="g.key">
-          <h3 v-if="g.label" class="group">{{ g.label }} <span>{{ g.items.length }}</span></h3>
+          <h3 v-if="g.label" class="group">
+            {{ g.label }}
+            <span class="group-end">
+              <button
+                v-if="g.key === 'error'"
+                type="button"
+                class="btn btn-ghost btn-sm btn-icon group-action"
+                :disabled="retryingAll"
+                title="Try reading every document here again"
+                aria-label="Retry all that couldn't be read"
+                @click="retryAllFailed"
+              ><Icon name="refresh" /></button>
+              <span>{{ g.items.length }}</span>
+            </span>
+          </h3>
           <div
             v-for="it in g.items"
             :key="it.id"
@@ -1347,6 +1378,16 @@ onUnmounted(() => {
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--text-faint);
+}
+
+.group-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.group-action {
+  margin: -0.3rem 0;
 }
 
 .row {

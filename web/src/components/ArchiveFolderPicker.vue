@@ -1,7 +1,12 @@
 <script setup>
 // A dialog to choose a folder in the archive: first the archive folder (when
 // there are several), then a folder inside it, one level at a time.
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+//
+// "New folder" adds a folder only here, not in the archive: filing creates
+// the destination folder anyway, so a folder made and then not used leaves
+// nothing behind. Folders made like this can be opened, nested and left
+// again while the dialog is open.
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { browseArchive } from '../api.js'
 import { hasSeveralArchives, splitArchivePath } from '../archivePath.js'
 import ArchivePath from './ArchivePath.vue'
@@ -35,11 +40,30 @@ const crumbs = computed(() => {
   return out
 })
 
+// Folders made with "New folder" that don't exist in the archive (yet).
+const made = ref([])
+const isNew = computed(() => made.value.includes(path.value))
+
+function madeIn(p) {
+  return made.value
+    .filter((m) => parentOf(m) === p)
+    .map((m) => ({ name: m.slice(m.lastIndexOf('/') + 1), path: m, isDir: true, isNew: true }))
+}
+
 async function go(p) {
-  loading.value = true
+  creating.value = false
   error.value = ''
+  if (made.value.includes(p)) {
+    current.value = { path: p, entries: madeIn(p) }
+    return
+  }
+  loading.value = true
   try {
-    current.value = await browseArchive(p, { stats: false })
+    const res = await browseArchive(p, { stats: false })
+    const names = new Set((res.entries ?? []).map((e) => e.name.toLowerCase()))
+    res.entries = [...(res.entries ?? []), ...madeIn(res.path ?? p).filter((e) => !names.has(e.name.toLowerCase()))]
+    res.entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }))
+    current.value = res
   } catch (e) {
     error.value = e.message || 'Could not list the folder.'
   } finally {
@@ -52,20 +76,64 @@ function parentOf(p) {
   return i < 0 ? '' : p.slice(0, i)
 }
 
+// --- New folder ---
+
+const creating = ref(false)
+const newName = ref('')
+const createError = ref('')
+const nameInput = ref(null)
+
+async function startCreating() {
+  creating.value = true
+  newName.value = ''
+  createError.value = ''
+  await nextTick()
+  nameInput.value?.focus()
+}
+
+function create() {
+  const name = newName.value.trim()
+  if (!name) return
+  if (name === '.' || name === '..' || /[/\\\0]/.test(name) || name.startsWith('.')) {
+    createError.value = "Enter a folder name without slashes that doesn't start with a dot."
+    return
+  }
+  const taken = folders.value.find((f) => f.name.toLowerCase() === name.toLowerCase())
+  if (taken) {
+    createError.value = `A folder called “${taken.name}” already exists here.`
+    return
+  }
+  const p = path.value ? `${path.value}/${name}` : name
+  made.value = [...made.value, p]
+  go(p)
+}
+
 onMounted(async () => {
   let p = props.start.trim().replace(/^\/+|\/+$/g, '')
   if (p === '.') p = ''
   if (several && !splitArchivePath(p).archive) p = ''
   // Walk up to the nearest folder that exists.
+  const wanted = p
   for (;;) {
     await go(p)
     if (!error.value || !p) break
     p = parentOf(p)
   }
+  // The folders below it are new (a suggestion, or typed in): show them as
+  // made here, and open the one asked for. Not when even the archive itself
+  // was not found.
+  if (!error.value && p !== wanted && !(several && p === '')) {
+    const missing = []
+    for (let m = wanted; m !== p; m = parentOf(m)) missing.unshift(m)
+    made.value = [...made.value, ...missing]
+    await go(wanted)
+  }
 })
 
 function onKeydown(e) {
-  if (e.key === 'Escape') emit('close')
+  if (e.key !== 'Escape') return
+  if (creating.value) creating.value = false
+  else emit('close')
 }
 window.addEventListener('keydown', onKeydown)
 onUnmounted(() => window.removeEventListener('keydown', onKeydown))
@@ -80,12 +148,40 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           <button type="button" class="btn btn-sm" @click="emit('close')">Close</button>
         </div>
 
-        <nav class="crumbs" aria-label="Folder">
-          <template v-for="(c, i) in crumbs" :key="c.path">
-            <button type="button" class="crumb" :disabled="i === crumbs.length - 1" @click="go(c.path)">{{ c.name }}</button>
-            <span v-if="i < crumbs.length - 1" class="sep">/</span>
-          </template>
-        </nav>
+        <div class="path-bar">
+          <nav class="crumbs" aria-label="Folder">
+            <template v-for="(c, i) in crumbs" :key="c.path">
+              <button type="button" class="crumb" :disabled="i === crumbs.length - 1" @click="go(c.path)">{{ c.name }}</button>
+              <span v-if="i < crumbs.length - 1" class="sep">/</span>
+            </template>
+          </nav>
+          <button
+            v-if="!creating && !atArchives && current"
+            type="button"
+            class="btn btn-sm"
+            :disabled="loading"
+            @click="startCreating"
+          >
+            <Icon name="plus" :size="14" /> New folder
+          </button>
+        </div>
+
+        <form v-if="creating" class="create" @submit.prevent="create">
+          <input
+            ref="nameInput"
+            v-model="newName"
+            type="text"
+            placeholder="Name of the new folder"
+            aria-label="Name of the new folder"
+            maxlength="128"
+            autocomplete="off"
+            spellcheck="false"
+            @input="createError = ''"
+          />
+          <button type="submit" class="btn btn-sm btn-primary" :disabled="!newName.trim()">Create</button>
+          <button type="button" class="btn btn-sm" @click="creating = false">Cancel</button>
+        </form>
+        <p v-if="creating && createError" class="error-text">{{ createError }}</p>
 
         <p v-if="error" class="error-text">{{ error }}</p>
 
@@ -96,15 +192,19 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           <button v-for="f in folders" :key="f.path" type="button" class="row" @click="go(f.path)">
             <Icon class="kind" :name="atArchives ? 'archive' : 'folder'" />
             <span class="name">{{ f.name }}</span>
+            <span v-if="f.isNew" class="badge">new</span>
             <Icon class="chev" name="chevron" :size="14" />
           </button>
-          <p v-if="!loading && current && !folders.length" class="empty">No subfolders here.</p>
+          <p v-if="isNew && !folders.length" class="empty">
+            New folder — it is created in the archive when you file the document.
+          </p>
+          <p v-else-if="!loading && current && !folders.length" class="empty">No subfolders here.</p>
         </div>
 
         <div class="foot">
           <span class="chosen">
             <template v-if="atArchives">Open one of your archives first.</template>
-            <template v-else>File into <ArchivePath :path="path" /></template>
+            <template v-else>File into <ArchivePath :path="path" /><span v-if="isNew" class="badge">new</span></template>
           </span>
           <button type="button" class="btn btn-primary" :disabled="atArchives || loading || !current" @click="emit('select', path)">
             Choose this folder
@@ -144,12 +244,60 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
   gap: 0.8rem;
 }
 
+.path-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.path-bar .btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
 .crumbs {
+  flex: 1;
+  min-width: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.15rem;
   font-size: 0.85rem;
+}
+
+.create {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.create input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.4rem 0.6rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.85rem;
+}
+
+.create input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.badge {
+  flex: none;
+  margin-left: 0.35rem;
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.72rem;
+  font-weight: 600;
 }
 
 .crumb {
