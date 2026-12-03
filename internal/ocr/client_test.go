@@ -2,11 +2,13 @@ package ocr
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -225,5 +227,51 @@ func TestRecognizeBatchRejectsWrongNumberOfTexts(t *testing.T) {
 	_, err := New(srv.URL).RecognizeBatch(context.Background(), [][]byte{{1}, {2}})
 	if err == nil || !strings.Contains(err.Error(), "1 texts for 2 pages") {
 		t.Fatalf("expected a count mismatch error, got: %v", err)
+	}
+}
+
+// The sidecar reads one request at a time; calls made together must wait
+// their turn in the client, so their deadlines don't run out queued there.
+func TestCallsReachTheSidecarOneAtATime(t *testing.T) {
+	var mu sync.Mutex
+	inFlight, most := 0, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		inFlight++
+		most = max(most, inFlight)
+		mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		w.Write([]byte(`{"texts":["a"],"pages":[{"text":"a"}]}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL)
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := c.RecognizeBatch(context.Background(), [][]byte{{1}}); err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if most != 1 {
+		t.Errorf("%d calls reached the sidecar at once, want 1", most)
+	}
+}
+
+func TestWaitingForTheSidecarEndsWithTheContext(t *testing.T) {
+	c := New("http://unused.invalid")
+	c.slot <- struct{}{} // another call is being read
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err := c.RecognizeBatch(ctx, [][]byte{{1}})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected the context's error, got: %v", err)
 	}
 }

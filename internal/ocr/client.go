@@ -24,6 +24,15 @@ type Client struct {
 	// (see post), and how often it tries again meanwhile.
 	WaitFor    time.Duration
 	RetryEvery time.Duration
+
+	// slot lets one OCR call at a time through to the sidecar. It reads
+	// one request at a time anyway (its models keep per-call state), so
+	// more only queue up there — and while queued there, their deadline
+	// (pageTimeout per page) would run out behind the other documents'
+	// pages: several files arriving together would fail with "context
+	// deadline exceeded" though each one alone reads in time. Queued here
+	// instead, a call's deadline only starts once it is sent.
+	slot chan struct{}
 }
 
 // The sidecar restarts after its GPU stopped working; loading the models
@@ -41,7 +50,11 @@ const pageTimeout = 5 * time.Minute
 
 func New(baseURL string) *Client {
 	// No client-wide timeout: each call sets its own, scaled to its pages.
-	return &Client{BaseURL: baseURL, HTTP: &http.Client{}, WaitFor: defaultWaitFor, RetryEvery: defaultRetryEvery}
+	return &Client{
+		BaseURL: baseURL, HTTP: &http.Client{},
+		WaitFor: defaultWaitFor, RetryEvery: defaultRetryEvery,
+		slot: make(chan struct{}, 1),
+	}
 }
 
 type recognizeResponse struct {
@@ -245,6 +258,14 @@ func (c *Client) post(ctx context.Context, path, field string, pngs [][]byte, ou
 		return fmt.Errorf("build request: %w", err)
 	}
 
+	if c.slot != nil {
+		select {
+		case c.slot <- struct{}{}:
+			defer func() { <-c.slot }()
+		case <-ctx.Done():
+			return fmt.Errorf("wait for the ocr service: %w", ctx.Err())
+		}
+	}
 	ans, err := c.call(ctx, path, w.FormDataContentType(), body.Bytes(), pageTimeout*time.Duration(len(pngs)))
 	if err != nil {
 		return err
