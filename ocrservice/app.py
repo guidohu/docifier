@@ -13,7 +13,9 @@ Hardware is configured through environment variables, all optional:
                Intel or NVIDIA GPU when the image has a PyTorch build for it
                and the container can reach it, otherwise the CPU. If the GPU
                fails to load the models or to read a test page, the service
-               falls back to the CPU instead of not starting.
+               falls back to the CPU instead of not starting; the GPU is first
+               tried in a child process, so one that crashes PyTorch outright
+               (a segfault) does so too.
   OCR_CPUS     Which CPUs PyTorch may run on: "auto" (default), "all", or a
                list such as "0-5" or "0,2,4-7". "auto" keeps to the
                performance cores on Intel CPUs that mix performance and
@@ -33,6 +35,9 @@ import io
 import json
 import logging
 import os
+import signal
+import subprocess
+import sys
 import threading
 
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
@@ -120,21 +125,80 @@ def configure_cpus() -> int:
 _threads = configure_cpus()
 
 
+# Run in a child process by gpu_works: brings up the GPU runtime and runs one
+# small computation on it. Exit code 3: PyTorch sees no such GPU.
+_GPU_PROBE = """
+import sys
+import torch
+device = sys.argv[1]
+if not getattr(torch, device).is_available():
+    sys.exit(3)
+x = torch.ones(64, 64, device=device)
+(x @ x).sum().item()
+"""
+_GPU_PROBE_TIMEOUT = 180
+
+
+def gpu_works(device: str, command: list[str] | None = None) -> bool:
+    """Whether the GPU is usable, found out in a child process: a broken GPU
+    runtime can crash the process that first touches it (a segfault, e.g.
+    right after "Can't initialize Level Zero Sysman"), which no except
+    clause catches, so trying it here would leave the container restarting
+    forever instead of falling back to the CPU."""
+    command = command or [sys.executable, "-c", _GPU_PROBE, device]
+    try:
+        r = subprocess.run(command, capture_output=True, text=True, timeout=_GPU_PROBE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        log.warning("the %s did not answer within %ds", device, _GPU_PROBE_TIMEOUT)
+        return False
+    if r.returncode == 0:
+        return True
+    if r.returncode == 3:
+        return False
+    if r.returncode < 0:
+        try:
+            why = f"crashed with {signal.Signals(-r.returncode).name}"
+        except ValueError:
+            why = f"was killed by signal {-r.returncode}"
+    else:
+        why = f"failed with exit code {r.returncode}"
+    output = (r.stderr or r.stdout).strip()
+    log.warning("trying the %s %s%s", device, why, f":\n{output[-2000:]}" if output else "")
+    return False
+
+
+def _hide_gpus(torch):
+    """Keeps PyTorch, and libraries asking it (transformers, surya), from
+    touching a GPU that crashed the probe: they would crash this process."""
+    for name in ("xpu", "cuda"):
+        mod = getattr(torch, name, None)
+        if mod is not None:
+            mod.is_available = lambda: False
+            mod.device_count = lambda: 0
+
+
 def choose_device(requested: str) -> str:
     """Resolves OCR_DEVICE to a device PyTorch can use here."""
     import torch
 
     requested = requested.strip().lower() or "auto"
-    xpu = hasattr(torch, "xpu") and torch.xpu.is_available()
-    cuda = torch.cuda.is_available()
+    # Only GPUs this PyTorch build supports are tried, so the CPU image
+    # doesn't pay for starting a probe.
+    built_for = {"xpu": bool(getattr(torch.version, "xpu", None)), "cuda": bool(torch.version.cuda)}
+    wanted = [d for d in (["xpu", "cuda"] if requested == "auto" else [requested]) if built_for.get(d)]
+    working = {d: gpu_works(d) for d in wanted}
+    if not any(working.values()):
+        _hide_gpus(torch)
+    xpu = working.get("xpu", False)
+    cuda = working.get("cuda", False)
     if requested == "auto":
         return "xpu" if xpu else "cuda" if cuda else "cpu"
     if requested == "xpu" and not xpu:
-        log.warning("OCR_DEVICE=xpu but no Intel GPU is available to PyTorch "
-                    "(is this the xpu image, and is /dev/dri passed in?); using the CPU")
+        log.warning("OCR_DEVICE=xpu but no working Intel GPU is available to PyTorch "
+                    "(is this the xpu image, is /dev/dri passed in, see above); using the CPU")
         return "cpu"
     if requested == "cuda" and not cuda:
-        log.warning("OCR_DEVICE=cuda but no NVIDIA GPU is available; using the CPU")
+        log.warning("OCR_DEVICE=cuda but no working NVIDIA GPU is available; using the CPU")
         return "cpu"
     if requested not in ("cpu", "xpu", "cuda"):
         log.warning("unknown OCR_DEVICE=%r; using the CPU", requested)
