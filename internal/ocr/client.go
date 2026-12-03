@@ -258,14 +258,10 @@ func (c *Client) post(ctx context.Context, path, field string, pngs [][]byte, ou
 		return fmt.Errorf("build request: %w", err)
 	}
 
-	if c.slot != nil {
-		select {
-		case c.slot <- struct{}{}:
-			defer func() { <-c.slot }()
-		case <-ctx.Done():
-			return fmt.Errorf("wait for the ocr service: %w", ctx.Err())
-		}
+	if err := c.take(ctx); err != nil {
+		return err
 	}
+	defer c.release()
 	ans, err := c.call(ctx, path, w.FormDataContentType(), body.Bytes(), pageTimeout*time.Duration(len(pngs)))
 	if err != nil {
 		return err
@@ -280,6 +276,47 @@ func (c *Client) post(ctx context.Context, path, field string, pngs [][]byte, ou
 		return fmt.Errorf("decode response: %w", err)
 	}
 	return nil
+}
+
+type queueHookKey struct{}
+
+// WithQueueHook returns ctx carrying fn, which OCR calls made with it call
+// with true when they have to wait for another call to finish first (see
+// Client.slot), and with false once their turn has come. A call that gets
+// its turn at once calls neither.
+func WithQueueHook(ctx context.Context, fn func(waiting bool)) context.Context {
+	return context.WithValue(ctx, queueHookKey{}, fn)
+}
+
+// take waits for c.slot, telling ctx's queue hook while it does.
+func (c *Client) take(ctx context.Context) error {
+	if c.slot == nil {
+		return nil
+	}
+	select {
+	case c.slot <- struct{}{}:
+		return nil
+	default:
+	}
+	hook, _ := ctx.Value(queueHookKey{}).(func(bool))
+	if hook != nil {
+		hook(true)
+	}
+	select {
+	case c.slot <- struct{}{}:
+		if hook != nil {
+			hook(false)
+		}
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("wait for the ocr service: %w", ctx.Err())
+	}
+}
+
+func (c *Client) release() {
+	if c.slot != nil {
+		<-c.slot
+	}
 }
 
 // answer is the sidecar's response to a call.

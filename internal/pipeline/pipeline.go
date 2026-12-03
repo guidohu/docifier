@@ -108,7 +108,7 @@ func (p *Pipeline) Process(ctx context.Context, user, path string) {
 	}
 	defer cleanup()
 
-	read, err := extract.Read(ctx, p.App.OCRClient(), local, p.Cfg.MaxPagesForVision, p.Cfg.RenderDPI, textLayer, rec)
+	read, err := extract.Read(ocrQueue(ctx, db, user, path, "extract"), p.App.OCRClient(), local, p.Cfg.MaxPagesForVision, p.Cfg.RenderDPI, textLayer, rec)
 	if err != nil {
 		log.Printf("extract %s: %v", path, err)
 		p.recordError(user, path, "extract", err.Error())
@@ -192,7 +192,7 @@ func (p *Pipeline) Process(ctx context.Context, user, path string) {
 	// (and moved) while its file is being replaced.
 	if textLayer {
 		setStage(db, user, path, "textlayer")
-		p.makeSearchable(ctx, upload, path, local, before, read.Layout, rec)
+		p.makeSearchable(ocrQueue(ctx, db, user, path, "textlayer"), upload, path, local, before, read.Layout, rec)
 	}
 
 	start = time.Now()
@@ -297,6 +297,22 @@ func setStage(db *store.DB, user, path, stage string) {
 	if err := db.SetStage(user, path, stage, "", 0, ""); err != nil {
 		log.Printf("set stage %s for %s: %v", stage, path, err)
 	}
+}
+
+// stageQueued is shown while a document waits for the OCR service to finish
+// another document's pages: it reads one call at a time (see ocr.Client).
+const stageQueued = "queued"
+
+// ocrQueue returns ctx for the OCR calls of stage: while one of them waits
+// for its turn the document shows as queued, then as stage again.
+func ocrQueue(ctx context.Context, db *store.DB, user, path, stage string) context.Context {
+	return ocr.WithQueueHook(ctx, func(waiting bool) {
+		if waiting {
+			setStage(db, user, path, stageQueued)
+		} else {
+			setStage(db, user, path, stage)
+		}
+	})
 }
 
 // progressReporter turns a streaming Generate call's per-token callback

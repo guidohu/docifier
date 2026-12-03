@@ -37,6 +37,7 @@ const listEl = ref(null)
 let timer = null
 
 const stageLabels = {
+  queued: 'Waiting in queue',
   extract: 'Reading the text',
   embed: 'Comparing with your archive',
   catalog: 'Loading your archive',

@@ -265,6 +265,55 @@ func TestCallsReachTheSidecarOneAtATime(t *testing.T) {
 	}
 }
 
+func TestQueueHookTellsWhileACallWaitsForItsTurn(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"texts":["a"],"pages":[{"text":"a"}]}`))
+	}))
+	defer srv.Close()
+	c := New(srv.URL)
+
+	var mu sync.Mutex
+	var got []bool
+	ctx := WithQueueHook(context.Background(), func(waiting bool) {
+		mu.Lock()
+		got = append(got, waiting)
+		mu.Unlock()
+	})
+
+	// Its turn comes at once: the hook isn't called.
+	if _, err := c.RecognizeBatch(ctx, [][]byte{{1}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("hook called %v for a call that didn't wait", got)
+	}
+
+	// Another call is being read: waiting, then its turn.
+	c.slot <- struct{}{}
+	done := make(chan error)
+	go func() {
+		_, err := c.RecognizeBatch(ctx, [][]byte{{1}})
+		done <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	<-c.slot
+	if err := <-done; err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 2 || !got[0] || got[1] {
+		t.Errorf("hook calls = %v, want [true false]", got)
+	}
+}
+
 func TestWaitingForTheSidecarEndsWithTheContext(t *testing.T) {
 	c := New("http://unused.invalid")
 	c.slot <- struct{}{} // another call is being read
