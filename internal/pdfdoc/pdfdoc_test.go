@@ -2,6 +2,8 @@ package pdfdoc
 
 import (
 	"bytes"
+	"errors"
+	"image/jpeg"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -95,5 +97,27 @@ func TestPageCount(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("expected 1 page, got %d", n)
+	}
+}
+
+func TestRenderJPEG(t *testing.T) {
+	path := writeMinimalPDF(t)
+
+	data, err := RenderJPEG(path, 0, 72, 80)
+	if err != nil {
+		t.Fatalf("RenderJPEG: %v", err)
+	}
+	img, err := jpeg.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("decode rendered JPEG: %v", err)
+	}
+	if b := img.Bounds(); b.Dx() != 200 || b.Dy() != 200 {
+		t.Errorf("rendered size = %v, want 200x200 at 72 DPI", b)
+	}
+
+	for _, page := range []int{-1, 1} {
+		if _, err := RenderJPEG(path, page, 72, 80); !errors.Is(err, ErrNoSuchPage) {
+			t.Errorf("page %d: err = %v, want ErrNoSuchPage", page, err)
+		}
 	}
 }

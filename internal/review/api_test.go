@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -159,7 +160,8 @@ func TestTheAPIRequiresALogin(t *testing.T) {
 	anon := &client{e: e}
 	for _, tc := range [][2]string{
 		{"GET", "/api/pending"}, {"POST", "/api/pending/1/accept"}, {"POST", "/api/pending/1/reject"},
-		{"POST", "/api/pending/reprocess-all"}, {"GET", "/api/pending/1/file"}, {"GET", "/thumbnail/1"},
+		{"POST", "/api/pending/reprocess-all"}, {"GET", "/api/pending/1/file"}, {"GET", "/api/pending/1/pages"}, {"GET", "/api/pending/1/pages/1"}, {"GET", "/thumbnail/1"},
+		{"POST", "/api/pending/1/delete-pages"}, {"POST", "/api/pending/combine"},
 		{"GET", "/api/archive/status"}, {"POST", "/api/archive/sync"}, {"POST", "/api/archive/purge"}, {"GET", "/api/archive/browse"},
 		{"GET", "/api/archive/file?path=x.pdf"}, {"GET", "/api/settings"}, {"PUT", "/api/settings"},
 		{"GET", "/api/ollama/tags"}, {"POST", "/api/browse"}, {"POST", "/api/browse/mkdir"}, {"GET", "/api/me"},
@@ -233,6 +235,9 @@ func TestUsersCannotTouchEachOthersItems(t *testing.T) {
 
 	for _, tc := range []struct{ method, path string }{
 		{"GET", "/api/pending/" + itoa(id) + "/file"},
+		{"GET", "/api/pending/" + itoa(id) + "/pages"},
+		{"GET", "/api/pending/" + itoa(id) + "/pages/1"},
+		{"POST", "/api/pending/" + itoa(id) + "/delete-pages"},
 		{"GET", "/thumbnail/" + itoa(id)},
 		{"POST", "/api/pending/" + itoa(id) + "/reject"},
 		{"POST", "/api/pending/" + itoa(id) + "/retry"},
@@ -336,6 +341,59 @@ func TestHandleAPIPendingFileNotFound(t *testing.T) {
 	for _, path := range []string{"/api/pending/999/file", "/api/pending/" + itoa(id) + "/file"} {
 		if rec := e.as(alice).get(path); rec.Code != 404 {
 			t.Errorf("%s: status = %d, want 404", path, rec.Code)
+		}
+	}
+}
+
+// onePagePDF is a tiny single-page PDF (200x200pt) that MuPDF can render.
+const onePagePDF = `%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>
+endobj
+trailer
+<< /Root 1 0 R >>
+%%EOF
+`
+
+func TestPendingPagesAreServedAsImages(t *testing.T) {
+	e := newEnv(t)
+	id := e.scan("scan.pdf", store.PendingItem{})
+	if err := os.WriteFile(filepath.Join(e.uploadDir, "scan.pdf"), []byte(onePagePDF), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := e.as(alice)
+
+	rec := a.get("/api/pending/" + itoa(id) + "/pages")
+	var pages pagesResponse
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &pages) != nil || pages.Count != 1 || pages.Version == "" {
+		t.Fatalf("pages: status %d, body %s", rec.Code, rec.Body.String())
+	}
+
+	rec = a.get("/api/pending/" + itoa(id) + "/pages/1")
+	if rec.Code != 200 {
+		t.Fatalf("page 1: status %d, body %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "image/jpeg" {
+		t.Errorf("content-type = %q, want image/jpeg", ct)
+	}
+	if _, err := jpeg.Decode(rec.Body); err != nil {
+		t.Errorf("page 1 is not a JPEG: %v", err)
+	}
+
+	for path, want := range map[string]int{
+		"/api/pending/" + itoa(id) + "/pages/2": 404,
+		"/api/pending/" + itoa(id) + "/pages/0": 400,
+		"/api/pending/" + itoa(id) + "/pages/x": 400,
+		"/api/pending/999/pages":                404,
+	} {
+		if rec := a.get(path); rec.Code != want {
+			t.Errorf("%s: status %d, want %d", path, rec.Code, want)
 		}
 	}
 }

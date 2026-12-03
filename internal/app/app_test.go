@@ -675,6 +675,54 @@ func TestWatcherSkipsRejectedFilesOnStartup(t *testing.T) {
 	}
 }
 
+// A file docifier put there itself (added in the browser) is processed by
+// whoever put it there; the watcher leaves it alone.
+func TestWatcherLeavesClaimedFilesAlone(t *testing.T) {
+	a := newApp(t)
+	calls := make(chan event, 10)
+	a.SetHandler(func(ctx context.Context, user, rel string) { calls <- event{user, rel} })
+	upload := t.TempDir()
+	a.UpdateSettings(ctx, alice, localSettings(upload, t.TempDir()))
+	a.Start([]string{alice})
+	time.Sleep(200 * time.Millisecond)
+
+	a.User(alice).Claim("added.pdf")
+	os.WriteFile(filepath.Join(upload, "added.pdf"), []byte("%PDF-1.4"), 0o644)
+	os.WriteFile(filepath.Join(upload, "scanned.pdf"), []byte("%PDF-1.4"), 0o644)
+
+	select {
+	case ev := <-calls:
+		if ev.rel != "scanned.pdf" {
+			t.Fatalf("got %+v, want only scanned.pdf", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("scanned.pdf was never picked up")
+	}
+	select {
+	case ev := <-calls:
+		t.Fatalf("the claimed file was processed again: %+v", ev)
+	case <-time.After(time.Second):
+	}
+}
+
+func TestAClaimHoldsOnceAndNotForever(t *testing.T) {
+	u := newApp(t).User(alice)
+	u.Claim("a.pdf")
+	if !u.takeClaim("a.pdf") || u.takeClaim("a.pdf") {
+		t.Error("a claim holds exactly once")
+	}
+	u.Claim("b.pdf")
+	u.Unclaim("b.pdf")
+	if u.takeClaim("b.pdf") {
+		t.Error("an undone claim must not hold")
+	}
+	u.Claim("c.pdf")
+	u.claimed["c.pdf"] = time.Now().Add(-claimTTL - time.Second)
+	if u.takeClaim("c.pdf") {
+		t.Error("an old claim must not hold")
+	}
+}
+
 func TestReprocessCallsTheHandlerWithTheUser(t *testing.T) {
 	a := newApp(t)
 	calls := make(chan event, 1)

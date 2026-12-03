@@ -16,9 +16,14 @@ import (
 )
 
 type Watcher struct {
-	f    storage.FS
-	mu   sync.Mutex
-	seen map[string]bool
+	f  storage.FS
+	mu sync.Mutex
+	// seen holds the paths already dispatched, and when: each is handled
+	// once while it stays in the folder. A path is forgotten once its file
+	// has left (filed, deleted), so a new file of the same name later — the
+	// same document dropped in again, a scanner's counter starting over —
+	// is handled too.
+	seen map[string]time.Time
 }
 
 // scanInterval is how often a folder on this machine is re-listed as a
@@ -57,7 +62,7 @@ func Run(ctx context.Context, f storage.FS, handle func(rel string)) error {
 	if u, ok := f.(*storage.Union); ok {
 		return runUnion(ctx, u, handle)
 	}
-	w := &Watcher{f: f, seen: map[string]bool{}}
+	w := &Watcher{f: f, seen: map[string]time.Time{}}
 	if local, ok := f.(*storage.Local); ok {
 		return w.runLocal(ctx, local, handle)
 	}
@@ -143,8 +148,9 @@ func (w *Watcher) runLocal(ctx context.Context, local *storage.Local, handle fun
 
 // scan lists the folder and dispatches every PDF found. Already-dispatched
 // paths are deduped via seen, so repeated calls only pick up genuinely new
-// files.
+// files; paths whose file is gone are forgotten (see seen).
 func (w *Watcher) scan(ctx context.Context, handle func(rel string)) {
+	listed := time.Now()
 	entries, err := w.f.List(ctx, "")
 	if err != nil {
 		if ctx.Err() == nil {
@@ -152,21 +158,37 @@ func (w *Watcher) scan(ctx context.Context, handle func(rel string)) {
 		}
 		return
 	}
+	present := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		if e.IsDir || !storage.IsPDF(e.Name) {
 			continue
 		}
+		present[e.Name] = true
 		w.dispatch(ctx, e.Name, handle)
+	}
+	w.forgetGone(present, listed)
+}
+
+// forgetGone forgets the dispatched paths missing from a listing taken at
+// listed. Only those dispatched before it: a file that arrived while the
+// folder was being listed may just not be in the listing yet.
+func (w *Watcher) forgetGone(present map[string]bool, listed time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for rel, at := range w.seen {
+		if !present[rel] && at.Before(listed) {
+			delete(w.seen, rel)
+		}
 	}
 }
 
 func (w *Watcher) dispatch(ctx context.Context, rel string, handle func(rel string)) {
 	w.mu.Lock()
-	if w.seen[rel] {
+	if _, ok := w.seen[rel]; ok {
 		w.mu.Unlock()
 		return
 	}
-	w.seen[rel] = true
+	w.seen[rel] = time.Now()
 	w.mu.Unlock()
 
 	go func() {

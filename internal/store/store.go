@@ -648,6 +648,13 @@ func (d *DB) InsertPending(user string, p PendingItem) (int64, error) {
 	return res.LastInsertId()
 }
 
+// PendingIDByPath returns the id of the user's pending row for sourcePath.
+func (d *DB) PendingIDByPath(user, sourcePath string) (int64, error) {
+	var id int64
+	err := d.QueryRow(`SELECT id FROM pending WHERE username = ? AND source_path = ?`, user, sourcePath).Scan(&id)
+	return id, err
+}
+
 // PendingStatus returns the status of the user's pending row for
 // sourcePath, or "" if there is none.
 func (d *DB) PendingStatus(user, sourcePath string) (string, error) {
@@ -748,6 +755,13 @@ func (d *DB) PendingThumbnail(user string, id int64) ([]byte, error) {
 	var png []byte
 	err := d.QueryRow(`SELECT thumbnail_png FROM pending WHERE username = ? AND id = ?`, user, id).Scan(&png)
 	return png, err
+}
+
+// SetPendingThumbnail replaces the list thumbnail of one of the user's queue
+// items, after its first page was deleted.
+func (d *DB) SetPendingThumbnail(user string, id int64, png []byte) error {
+	_, err := d.Exec(`UPDATE pending SET thumbnail_png = ? WHERE username = ? AND id = ?`, png, user, id)
+	return err
 }
 
 func (d *DB) ResolvePending(user string, id int64, status string) error {

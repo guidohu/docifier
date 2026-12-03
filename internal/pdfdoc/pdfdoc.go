@@ -2,7 +2,10 @@
 package pdfdoc
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"image/jpeg"
 
 	"github.com/gen2brain/go-fitz"
 )
@@ -87,4 +90,30 @@ func PageCount(path string) (int, error) {
 	}
 	defer doc.Close()
 	return doc.NumPage(), nil
+}
+
+// ErrNoSuchPage is returned for a page number past the end of the document.
+var ErrNoSuchPage = errors.New("no such page")
+
+// RenderJPEG renders one page (0-based) of the PDF to a JPEG at the given
+// DPI: much smaller than a PNG for scans, which is what a phone wants when
+// it shows the document page by page instead of in a PDF viewer.
+func RenderJPEG(path string, page int, dpi float64, quality int) ([]byte, error) {
+	doc, err := fitz.New(path)
+	if err != nil {
+		return nil, fmt.Errorf("open pdf: %w", err)
+	}
+	defer doc.Close()
+	if page < 0 || page >= doc.NumPage() {
+		return nil, fmt.Errorf("page %d of %d: %w", page, doc.NumPage(), ErrNoSuchPage)
+	}
+	img, err := doc.ImageDPI(page, dpi)
+	if err != nil {
+		return nil, fmt.Errorf("render page %d: %w", page, err)
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
+		return nil, fmt.Errorf("encode page %d: %w", page, err)
+	}
+	return buf.Bytes(), nil
 }

@@ -7,12 +7,14 @@ import { RouterLink } from 'vue-router'
 import DecisionPanel from '../components/DecisionPanel.vue'
 import ArchivePath from '../components/ArchivePath.vue'
 import Icon from '../components/Icon.vue'
+import PageRail from '../components/PageRail.vue'
+import PdfPages from '../components/PdfPages.vue'
 import SetupChecklist from '../components/SetupChecklist.vue'
 import { settingsState } from '../settingsStore.js'
 import { refreshStatus, setInboxCounts, statusState } from '../statusStore.js'
 import { confirmDialog, toast, ui } from '../ui.js'
 import { ago } from '../time.js'
-import { deletePending, deleteRejectedPending, fetchPending, pendingFileUrl, rejectPending, reprocessAllPending, retryPending, thumbnailUrl, undoAccepted } from '../api.js'
+import { acceptPending, combinePending, deletePending, deleteRejectedPending, fetchPending, pendingFileUrl, rejectPending, reprocessAllPending, retryPending, thumbnailUrl, undoAccepted, uploadDocuments } from '../api.js'
 
 const processing = ref([])
 const pending = ref([])
@@ -24,6 +26,11 @@ const view = ref('review') // review | rejected
 const selectedId = ref(null)
 const mobileDetail = ref(false) // on a phone: the detail replaces the list
 const docModal = ref(false) // the document, on screens too narrow for its own column
+// Phones and tablets show a PDF in an iframe as a blank box or only its first
+// page, so there the document is shown as page images instead.
+const pageImagesQuery = window.matchMedia('(max-width: 760px), (pointer: coarse)')
+const usePageImages = ref(pageImagesQuery.matches)
+const onPageImagesChange = (e) => (usePageImages.value = e.matches)
 const busyIds = ref(new Set())
 const panel = ref(null)
 const listEl = ref(null)
@@ -71,6 +78,344 @@ function fileName(p) {
   return (p ?? '').split(/[\\/]/).pop()
 }
 
+// What a row is called: the suggested name once there is one.
+function label(it) {
+  return it.kind === 'pending' && it.suggestedFilename ? it.suggestedFilename : fileName(it.sourcePath)
+}
+
+// --- the document shown, and editing it ---
+
+// Bumped whenever the selected document's file changed (pages deleted,
+// documents combined), so the viewer and page thumbnails load it again.
+const docVersion = ref(0)
+// The page to show in the PDF viewer, after a click on its thumbnail.
+const docPage = ref(null)
+watch(selectedId, () => (docPage.value = null))
+
+// Documents being read can't be edited: the pipeline may replace the file.
+const editable = computed(() => !!selected.value && selected.value.kind !== 'processing')
+
+function frameSrc(id) {
+  return pendingFileUrl(id) + (docPage.value ? `#page=${docPage.value}` : '')
+}
+
+function onDocChanged() {
+  docVersion.value++
+  docPage.value = null
+  load()
+}
+
+// --- several documents at once ---
+
+// Checked rows, for acting on several documents at once; independent of the
+// one selected (shown). Shift-click checks a range from the last one checked.
+const checked = ref(new Set())
+let anchorId = null
+const checkedItems = computed(() => ordered.value.filter((i) => checked.value.has(i.id)))
+const allChecked = computed(() => ordered.value.length > 0 && checkedItems.value.length === ordered.value.length)
+const bulkBusy = ref(false)
+
+function setChecked(ids, on) {
+  const s = new Set(checked.value)
+  for (const id of ids) on ? s.add(id) : s.delete(id)
+  checked.value = s
+}
+
+function clearChecks() {
+  checked.value = new Set()
+  anchorId = null
+}
+
+function checkRange(it) {
+  const list = ordered.value
+  const from = list.findIndex((x) => x.id === (anchorId ?? selectedId.value))
+  const to = list.findIndex((x) => x.id === it.id)
+  if (from < 0 || to < 0) return setChecked([it.id], true)
+  const [a, b] = from < to ? [from, to] : [to, from]
+  setChecked(list.slice(a, b + 1).map((x) => x.id), true)
+}
+
+function toggleCheck(it, e) {
+  if (e?.shiftKey) checkRange(it)
+  else setChecked([it.id], !checked.value.has(it.id))
+  anchorId = it.id
+}
+
+function toggleAll() {
+  if (allChecked.value) clearChecks()
+  else setChecked(ordered.value.map((i) => i.id), true)
+}
+
+// ⌘/Ctrl-click checks a row, Shift-click a range; a plain click shows it.
+function onRowClick(it, e) {
+  if (e.metaKey || e.ctrlKey) return toggleCheck(it)
+  if (e.shiftKey) {
+    checkRange(it)
+    anchorId = it.id
+    return
+  }
+  select(it.id)
+}
+
+watch(view, clearChecks)
+
+const acceptable = computed(() => checkedItems.value.filter((i) => i.kind === 'pending' && i.suggestedFilename))
+const rejectable = computed(() => checkedItems.value.filter((i) => i.kind === 'pending' || i.kind === 'error'))
+const deletable = computed(() => checkedItems.value.filter((i) => i.kind !== 'processing'))
+const canCombine = computed(() => checkedItems.value.length >= 2 && checkedItems.value.every((i) => i.kind !== 'processing'))
+
+function plural(n, one, many = one + 's') {
+  return `${n} ${n === 1 ? one : many}`
+}
+
+// Runs fn on each item one after another (the server moves one file at a
+// time anyway), and returns the ids it worked for and the first error.
+async function eachItem(items, fn) {
+  const done = []
+  let failed = 0
+  let firstError = ''
+  for (const it of items) {
+    try {
+      await fn(it)
+      done.push(it.id)
+    } catch (e) {
+      failed++
+      firstError ||= `${label(it)}: ${e.message}`
+    }
+  }
+  setChecked(done, false)
+  return { done, failed, firstError }
+}
+
+async function bulkAccept() {
+  const items = acceptable.value
+  const skipped = checkedItems.value.length - items.length
+  const shown = items.slice(0, 6).map((i) => `${i.suggestedFilename}  →  ${i.suggestedDir || 'the top folder'}`)
+  if (items.length > shown.length) shown.push(`… and ${items.length - shown.length} more`)
+  if (skipped) shown.push(`${plural(skipped, 'selected document')} without a suggestion ${skipped === 1 ? 'is' : 'are'} left as ${skipped === 1 ? 'it is' : 'they are'}.`)
+  const ok = await confirmDialog({
+    title: `File ${plural(items.length, 'document')} as suggested?`,
+    message: 'Each goes to the folder and under the name shown in the list.',
+    details: shown,
+    confirmLabel: `File ${items.length}`,
+  })
+  if (!ok) return
+  bulkBusy.value = true
+  try {
+    const { done, failed, firstError } = await eachItem(items, (it) =>
+      acceptPending(it.id, (it.suggestedDir ?? '').trim(), it.suggestedFilename.trim()),
+    )
+    if (done.length) {
+      toast(`Filed ${plural(done.length, 'document')}.`, {
+        tone: 'success',
+        action: { label: 'Undo', run: () => undoMany(done) },
+      })
+    }
+    if (failed) toast(`${plural(failed, 'document')} couldn't be filed — ${firstError}`, { tone: 'error' })
+    await load()
+    refreshStatus()
+  } finally {
+    bulkBusy.value = false
+  }
+}
+
+async function undoMany(ids) {
+  let failed = 0
+  let firstError = ''
+  for (const id of ids) {
+    try {
+      await undoAccepted(id)
+    } catch (e) {
+      failed++
+      firstError ||= e.message
+    }
+  }
+  view.value = 'review'
+  await load()
+  refreshStatus()
+  if (failed) toast(`${plural(failed, 'document')} couldn't be moved back: ${firstError}`, { tone: 'error' })
+  else toast('Moved back to your inbox.', { tone: 'info' })
+}
+
+async function bulkReject() {
+  const items = rejectable.value
+  bulkBusy.value = true
+  try {
+    const { done, failed, firstError } = await eachItem(items, (it) => rejectPending(it.id))
+    if (done.length) toast(`${plural(done.length, 'document')} not filed — find ${done.length === 1 ? 'it' : 'them'} under “Not filed”.`, { tone: 'info' })
+    if (failed) toast(`${plural(failed, 'document')} couldn't be set aside — ${firstError}`, { tone: 'error' })
+    await load()
+  } finally {
+    bulkBusy.value = false
+  }
+}
+
+async function bulkDelete() {
+  const items = deletable.value
+  const skipped = checkedItems.value.length - items.length
+  const details = ["This can't be undone.", 'To keep the files but not file them, use “Don’t file” instead.']
+  if (skipped) details.push(`${plural(skipped, 'document')} being read ${skipped === 1 ? 'is' : 'are'} left alone.`)
+  const ok = await confirmDialog({
+    title: `Delete ${plural(items.length, 'document')}?`,
+    message: `The ${items.length === 1 ? 'file is' : 'files are'} deleted from your inbox folder and removed from this list.`,
+    details,
+    confirmLabel: 'Delete',
+    danger: true,
+  })
+  if (!ok) return
+  bulkBusy.value = true
+  try {
+    const { done, failed, firstError } = await eachItem(items, (it) => deletePending(it.id))
+    if (done.length) toast(`Deleted ${plural(done.length, 'document')}.`, { tone: 'info' })
+    if (failed) toast(`${plural(failed, 'document')} couldn't be deleted — ${firstError}`, { tone: 'error' })
+    await load()
+  } finally {
+    bulkBusy.value = false
+  }
+}
+
+// Joins the checked documents into the first one, in the order of the list
+// (the order they were scanned in), which is then read again.
+async function combine() {
+  const items = checkedItems.value
+  const ok = await confirmDialog({
+    title: `Combine ${items.length} documents into one?`,
+    message: `Their pages are joined in this order into ${fileName(items[0].sourcePath)}, which then gets a new suggestion.`,
+    details: [
+      ...items.map((it, i) => `${i + 1}. ${label(it)}`),
+      `The other ${items.length === 2 ? 'file is' : 'files are'} deleted from your inbox folder.`,
+    ],
+    confirmLabel: 'Combine',
+  })
+  if (!ok) return
+  bulkBusy.value = true
+  try {
+    const res = await combinePending(items.map((i) => i.id))
+    clearChecks()
+    view.value = 'review'
+    await load()
+    selectedId.value = res.id
+    docVersion.value++
+    if (res.failed) toast(res.error, { tone: 'error' })
+    else toast(`Combined into ${fileName(items[0].sourcePath)}. Reading it again…`, { tone: 'success' })
+  } catch (e) {
+    toast(e.message || "Couldn't combine them.", { tone: 'error' })
+  } finally {
+    bulkBusy.value = false
+  }
+}
+
+
+// --- adding documents: PDFs dropped on the list ---
+
+// The landing zone shows while files from the computer are dragged over the
+// list. dragenter and dragleave fire for every element crossed on the way,
+// so they are counted.
+let dragDepth = 0
+const dropActive = ref(false)
+const dropRefused = ref(false) // what is dragged is known to hold no PDF
+const dropTarget = ref('') // with several inbox folders: the one under the pointer
+const uploading = ref(null) // { count, pct } while documents are being sent
+
+// With several inbox folders, each is a target of its own.
+const uploadTargets = computed(() => (settingsState.uploads.length > 1 ? settingsState.uploads.map((u) => u.name).filter(Boolean) : []))
+
+function isFileDrag(e) {
+  return [...(e.dataTransfer?.types ?? [])].includes('Files')
+}
+
+function isPDF(file) {
+  return file.type === 'application/pdf' || /\.pdf$/i.test(file.name)
+}
+
+// While dragging, browsers reveal only the files' types (Safari not even
+// those), so this can only tell when there is surely no PDF.
+function dragHoldsNoPDF(e) {
+  const files = [...(e.dataTransfer?.items ?? [])].filter((i) => i.kind === 'file')
+  return files.length > 0 && files.every((i) => i.type && i.type !== 'application/pdf')
+}
+
+function onDragEnter(e) {
+  if (!isFileDrag(e)) return
+  e.preventDefault()
+  dragDepth++
+  dropActive.value = true
+  dropRefused.value = dragHoldsNoPDF(e)
+}
+
+function onDragOver(e) {
+  if (!isFileDrag(e)) return
+  e.preventDefault()
+  e.dataTransfer.dropEffect = dropRefused.value || uploading.value ? 'none' : 'copy'
+}
+
+function onDragLeave(e) {
+  if (!isFileDrag(e)) return
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (dragDepth === 0) endDrag()
+}
+
+function endDrag() {
+  dragDepth = 0
+  dropActive.value = false
+  dropTarget.value = ''
+}
+
+function onDrop(e, folder = '') {
+  if (!isFileDrag(e)) return
+  e.preventDefault()
+  e.stopPropagation()
+  endDrag()
+  if (!uploading.value) addDocuments([...e.dataTransfer.files], folder)
+}
+
+// A file dropped anywhere else on the page must not make the browser leave
+// the app to show it.
+function guardWindowDrop(e) {
+  if (!isFileDrag(e) || e.defaultPrevented) return
+  e.preventDefault()
+  if (e.type === 'dragover') e.dataTransfer.dropEffect = 'none'
+  else endDrag()
+}
+
+async function addDocuments(files, folder) {
+  const pdfs = files.filter(isPDF)
+  const others = files.filter((f) => !isPDF(f))
+  if (others.length) {
+    const what = others.length === 1 ? `${others[0].name} isn't a PDF` : `${others.length} files aren't PDFs`
+    toast(`${what} — only PDFs can be added.`, { tone: 'error' })
+  }
+  if (!pdfs.length) return
+  view.value = 'review'
+  uploading.value = { count: pdfs.length, pct: 0 }
+  try {
+    const res = await uploadDocuments(pdfs, {
+      folder,
+      onProgress: (p) => (uploading.value = { count: pdfs.length, pct: Math.round(p * 100) }),
+    })
+    const added = res.files.filter((f) => f.path)
+    const failed = res.files.filter((f) => !f.path)
+    if (added.length) {
+      const one = added.length === 1
+      toast(`Added ${plural(added.length, 'document')} — reading ${one ? 'it' : 'them'} now.`, { tone: 'success' })
+    }
+    if (failed.length) {
+      const what = failed.length === 1 ? failed[0].name : plural(failed.length, 'document')
+      toast(`${what} couldn't be added — ${failed[0].error}`, { tone: 'error' })
+    }
+    await load()
+    // They are in the list already, being read: show the first of them.
+    const first = added.find((f) => f.id && ordered.value.some((i) => i.id === f.id))
+    if (first) {
+      select(first.id, { openDetail: false })
+      scrollSelectedIntoView()
+    }
+  } catch (e) {
+    toast(e.message || "Couldn't add the documents.", { tone: 'error' })
+  } finally {
+    uploading.value = null
+  }
+}
 
 async function load() {
   try {
@@ -80,6 +425,9 @@ async function load() {
     errored.value = data.errored ?? []
     rejected.value = [...(data.rejected ?? [])].reverse()
     loadError.value = ''
+    // Forget checks of documents no longer listed (filed, deleted, combined).
+    const listed = new Set(ordered.value.map((i) => i.id))
+    if ([...checked.value].some((id) => !listed.has(id))) checked.value = new Set([...checked.value].filter((id) => listed.has(id)))
     setInboxCounts({
       pending: pending.value.length,
       processing: processing.value.length,
@@ -282,7 +630,21 @@ function onKey(e) {
     return
   }
   if (typingIn(e.target) || e.metaKey || e.ctrlKey || e.altKey) return
-  if (e.key === 'ArrowDown' || e.key === 'j') {
+  if (e.key === 'Escape' && checked.value.size) {
+    e.preventDefault()
+    clearChecks()
+  } else if (e.key === 'x' && selected.value) {
+    e.preventDefault()
+    toggleCheck(selected.value)
+  } else if (e.key === 'Delete' || e.key === 'Backspace') {
+    if (checked.value.size) {
+      e.preventDefault()
+      if (deletable.value.length && !bulkBusy.value) bulkDelete()
+    } else if (selected.value && selected.value.kind !== 'processing') {
+      e.preventDefault()
+      remove(selected.value)
+    }
+  } else if (e.key === 'ArrowDown' || e.key === 'j') {
     e.preventDefault()
     move(1)
   } else if (e.key === 'ArrowUp' || e.key === 'k') {
@@ -316,6 +678,9 @@ const inboxFolderNames = computed(() => settingsState.uploads.map((u) => u.name 
 
 onMounted(() => {
   window.addEventListener('keydown', onKey)
+  window.addEventListener('dragover', guardWindowDrop)
+  window.addEventListener('drop', guardWindowDrop)
+  pageImagesQuery.addEventListener('change', onPageImagesChange)
   if (noFolders.value) {
     loading.value = false
     return
@@ -325,6 +690,9 @@ onMounted(() => {
 onUnmounted(() => {
   clearTimeout(timer)
   window.removeEventListener('keydown', onKey)
+  window.removeEventListener('dragover', guardWindowDrop)
+  window.removeEventListener('drop', guardWindowDrop)
+  pageImagesQuery.removeEventListener('change', onPageImagesChange)
 })
 </script>
 
@@ -335,8 +703,63 @@ onUnmounted(() => {
 
   <div v-else class="inbox" :class="{ 'detail-open': mobileDetail }">
     <!-- The list -->
-    <aside class="list-pane" aria-label="Documents">
-      <div class="list-head">
+    <aside
+      class="list-pane"
+      aria-label="Documents"
+      @dragenter="onDragEnter"
+      @dragover="onDragOver"
+      @dragleave="onDragLeave"
+      @drop="onDrop($event)"
+    >
+      <!-- With documents checked: what can be done with all of them. -->
+      <div v-if="checked.size" class="bulk-bar" role="toolbar" aria-label="Selected documents">
+        <div class="bulk-top">
+          <label class="bulk-count">
+            <input type="checkbox" :checked="allChecked" :indeterminate="!allChecked" aria-label="Select all" @change="toggleAll" />
+            {{ checked.size }} selected
+          </label>
+          <span class="bulk-top-actions">
+            <button
+              type="button"
+              class="btn btn-sm btn-icon btn-danger-ghost"
+              :disabled="bulkBusy || !deletable.length"
+              title="Delete them from your inbox folder"
+              aria-label="Delete selected"
+              @click="bulkDelete"
+            ><Icon name="trash" /></button>
+            <button type="button" class="btn btn-sm btn-icon btn-ghost" title="Clear the selection (Esc)" aria-label="Clear selection" @click="clearChecks">
+              <Icon name="x" />
+            </button>
+          </span>
+        </div>
+        <div class="bulk-actions">
+          <button
+            v-if="view === 'review'"
+            type="button"
+            class="btn btn-sm btn-primary"
+            :disabled="bulkBusy || !acceptable.length"
+            :title="acceptable.length ? `File ${plural(acceptable.length, 'document')} as suggested` : 'None of these has a suggestion yet'"
+            @click="bulkAccept"
+          ><Icon name="check" /> Accept</button>
+          <button
+            v-if="view === 'review'"
+            type="button"
+            class="btn btn-sm"
+            :disabled="bulkBusy || !rejectable.length"
+            title="Leave them in your inbox folder without filing them"
+            @click="bulkReject"
+          >Don't file</button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="bulkBusy || !canCombine"
+            :title="canCombine ? 'Join them into one document, in the order of the list' : 'Select two or more documents that are not being read'"
+            @click="combine"
+          ><Icon name="layers" /> Combine</button>
+        </div>
+      </div>
+
+      <div v-else class="list-head">
         <div class="seg" role="tablist">
           <button type="button" role="tab" :aria-selected="view === 'review'" :class="{ active: view === 'review' }" @click="view = 'review'">
             To review <span class="count-badge">{{ pending.length }}</span>
@@ -394,6 +817,14 @@ onUnmounted(() => {
           </div>
         </div>
         <p v-if="loadError" class="alert alert-danger"><Icon name="alert" /><span class="alert-body">{{ loadError }}</span></p>
+        <div v-if="uploading" class="alert alert-info upload-note" aria-live="polite">
+          <span class="spinner" />
+          <div class="alert-body">
+            <template v-if="uploading.pct < 100">Sending {{ plural(uploading.count, 'document') }}… {{ uploading.pct }}%</template>
+            <template v-else>Saving {{ plural(uploading.count, 'document') }} in your inbox folder…</template>
+            <div class="progress" :class="{ indeterminate: uploading.pct >= 100 }"><div :style="{ width: uploading.pct + '%' }" /></div>
+          </div>
+        </div>
       </div>
 
       <div v-if="loading" class="list-skeleton">
@@ -404,7 +835,7 @@ onUnmounted(() => {
         <template v-if="view === 'review'">
           <Icon name="check-circle" :size="28" />
           <strong>All caught up</strong>
-          <span>New documents in {{ inboxFolderNames }} appear here.</span>
+          <span>New documents in {{ inboxFolderNames }} appear here — or drop PDFs here to add them.</span>
         </template>
         <template v-else>
           <strong>Nothing set aside</strong>
@@ -412,26 +843,45 @@ onUnmounted(() => {
         </template>
       </div>
 
-      <div v-else ref="listEl" class="list" role="listbox" aria-label="Documents" tabindex="-1">
+      <div
+        v-else
+        ref="listEl"
+        class="list"
+        :class="{ checking: checked.size > 0 }"
+        role="listbox"
+        aria-label="Documents"
+        aria-multiselectable="true"
+        tabindex="-1"
+      >
         <template v-for="g in groups" :key="g.key">
           <h3 v-if="g.label" class="group">{{ g.label }} <span>{{ g.items.length }}</span></h3>
-          <button
+          <div
             v-for="it in g.items"
             :key="it.id"
-            type="button"
             role="option"
+            tabindex="0"
             class="row"
-            :class="[{ selected: it.id === selectedId }, 'row-' + it.kind]"
+            :class="[{ selected: it.id === selectedId, checked: checked.has(it.id) }, 'row-' + it.kind]"
             :aria-selected="it.id === selectedId"
-            @click="select(it.id)"
+            @click="onRowClick(it, $event)"
+            @keydown.enter.self.prevent="select(it.id)"
+            @keydown.space.self.prevent="toggleCheck(it)"
           >
+            <input
+              type="checkbox"
+              class="row-check"
+              :checked="checked.has(it.id)"
+              :aria-label="`Select ${label(it)}`"
+              :title="`Select (x) — ${isMac ? '⌘' : 'Ctrl'}-click or Shift-click a row also selects`"
+              @click.stop.prevent="toggleCheck(it, $event)"
+            />
             <span class="thumb">
               <img v-if="it.kind !== 'processing'" :src="thumbnailUrl(it.id)" alt="" loading="lazy" @error="$event.target.style.display = 'none'" />
               <Icon name="file" :size="18" />
             </span>
             <span class="row-main">
               <span class="row-title" :class="{ mono: it.kind !== 'pending' || !it.suggestedFilename }">
-                {{ it.kind === 'pending' && it.suggestedFilename ? it.suggestedFilename : fileName(it.sourcePath) }}
+                {{ label(it) }}
               </span>
               <span v-if="it.kind === 'pending'" class="row-sub">
                 <Icon name="folder" :size="12" /> <ArchivePath :path="it.suggestedDir ?? ''" />
@@ -448,10 +898,19 @@ onUnmounted(() => {
               </span>
             </span>
             <span class="row-meta">
-              <span class="faint">{{ ago(it.createdAt) }}</span>
+              <span class="faint row-age">{{ ago(it.createdAt) }}</span>
+              <button
+                v-if="it.kind !== 'processing'"
+                type="button"
+                class="btn btn-ghost btn-sm btn-icon row-del"
+                :disabled="busyIds.has(it.id)"
+                title="Delete this scan"
+                :aria-label="`Delete ${label(it)}`"
+                @click.stop="remove(it)"
+              ><Icon name="trash" :size="14" /></button>
               <span v-if="it.kind === 'pending' && it.confidence < 0.5" class="check-tag" title="Low confidence — have a closer look">Check</span>
             </span>
-          </button>
+          </div>
         </template>
       </div>
 
@@ -460,11 +919,57 @@ onUnmounted(() => {
         <span><span class="kbd">{{ isMac ? '⌘' : 'Ctrl' }}</span> <span class="kbd">↵</span> accept</span>
         <RouterLink :to="{ name: 'archive', query: { tab: 'recent' } }" class="foot-link">Recently filed</RouterLink>
       </footer>
+
+      <!-- The landing zone for PDFs dragged in from the computer. -->
+      <div v-if="dropActive" class="drop-zone" :class="{ refused: dropRefused || uploading }">
+        <template v-if="uploading">
+          <span class="spinner big" />
+          <strong>Still adding the last ones…</strong>
+          <span>Drop more once they're in.</span>
+        </template>
+        <template v-else-if="dropRefused">
+          <Icon name="alert" :size="30" />
+          <strong>Only PDFs can be added</strong>
+        </template>
+        <template v-else>
+          <Icon name="upload" :size="30" />
+          <strong>Drop to add to “To review”</strong>
+          <span v-if="!uploadTargets.length">They are saved in your inbox folder and read right away.</span>
+          <template v-else>
+            <span>Into which inbox folder?</span>
+            <div class="drop-targets">
+              <div
+                v-for="name in uploadTargets"
+                :key="name"
+                class="drop-target"
+                :class="{ hot: dropTarget === name }"
+                @dragenter="dropTarget = name"
+                @dragleave="dropTarget === name && (dropTarget = '')"
+                @drop="onDrop($event, name)"
+              >
+                <Icon name="inbox" /> {{ name }}
+              </div>
+            </div>
+            <span class="faint small">Dropped anywhere else, they go into {{ uploadTargets[0] }}.</span>
+          </template>
+        </template>
+      </div>
     </aside>
 
     <!-- The document -->
     <section class="doc-pane" aria-label="Document preview">
-      <iframe v-if="selected" :key="selected.id" class="doc-frame" :src="pendingFileUrl(selected.id)" title="Document preview" />
+      <template v-if="selected">
+        <PageRail
+          v-if="editable"
+          :item="selected"
+          :version="docVersion"
+          :current="docPage"
+          @go="docPage = $event"
+          @changed="onDocChanged"
+          @reprocess="load"
+        />
+        <iframe :key="`${selected.id}-${docVersion}-${docPage}`" class="doc-frame" :src="frameSrc(selected.id)" title="Document preview" />
+      </template>
       <div v-else class="doc-empty faint">
         <Icon name="file" :size="40" />
         <span>Select a document to see it here.</span>
@@ -481,6 +986,18 @@ onUnmounted(() => {
           <Icon name="eye" /> View document
         </button>
       </div>
+
+      <!-- On a phone the document has no column of its own: the top of its
+           first page, so it's clear what it is before judging where it goes. -->
+      <button
+        v-if="selected"
+        type="button"
+        class="mobile-preview"
+        aria-label="View the whole document"
+        @click="docModal = true"
+      >
+        <PdfPages :id="selected.id" :version="docVersion" teaser />
+      </button>
 
       <div v-if="!selected" class="panel-empty faint">
         <template v-if="!loading">Nothing selected.</template>
@@ -560,7 +1077,27 @@ onUnmounted(() => {
               <button type="button" class="btn btn-sm" @click="docModal = false">Close</button>
             </div>
           </div>
-          <iframe class="modal-frame" :src="pendingFileUrl(selected.id)" title="Document" />
+          <PdfPages
+            v-if="usePageImages"
+            :id="selected.id"
+            :version="docVersion"
+            :item="editable ? selected : null"
+            class="modal-pages"
+            @changed="onDocChanged"
+            @reprocess="load"
+          />
+          <div v-else class="modal-doc">
+            <PageRail
+              v-if="editable"
+              :item="selected"
+              :version="docVersion"
+              :current="docPage"
+              @go="docPage = $event"
+              @changed="onDocChanged"
+              @reprocess="load"
+            />
+            <iframe :key="`${selected.id}-${docVersion}-${docPage}`" class="modal-frame" :src="frameSrc(selected.id)" title="Document" />
+          </div>
         </div>
       </div>
     </Teleport>
@@ -583,6 +1120,7 @@ onUnmounted(() => {
 /* --- list --- */
 
 .list-pane {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -596,6 +1134,43 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 0.5rem;
   padding: 0.75rem 0.8rem 0.6rem;
+}
+
+.bulk-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin: 0.55rem 0.5rem 0.45rem;
+  padding: 0.4rem 0.45rem 0.4rem 0.6rem;
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+}
+
+.bulk-count {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.bulk-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.bulk-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.bulk-top-actions {
+  display: flex;
+  gap: 0.2rem;
 }
 
 .banners {
@@ -616,6 +1191,100 @@ onUnmounted(() => {
 
 .list-skeleton .skeleton {
   height: 64px;
+}
+
+/* --- dropping PDFs on the list --- */
+
+.drop-zone {
+  position: absolute;
+  inset: 0.5rem;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  padding: 1.5rem;
+  border: 2px dashed var(--accent);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--accent-soft) 92%, transparent);
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  text-align: center;
+  animation: drop-in 0.12s ease-out;
+}
+
+.drop-zone > .icon {
+  color: var(--accent);
+  margin-bottom: 0.2rem;
+}
+
+.drop-zone strong {
+  color: var(--text);
+  font-size: 1rem;
+}
+
+.drop-zone.refused {
+  border-color: var(--border-strong);
+  background: color-mix(in srgb, var(--surface-muted) 94%, transparent);
+}
+
+.drop-zone.refused > .icon {
+  color: var(--text-faint);
+}
+
+.drop-targets {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  width: 100%;
+  max-width: 240px;
+  margin: 0.5rem 0 0.2rem;
+}
+
+.drop-target {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.75rem 0.9rem;
+  border: 1.5px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 550;
+  transition: border-color 0.1s, background 0.1s, box-shadow 0.1s;
+}
+
+/* So crossing the icon doesn't count as leaving the target. */
+.drop-target > * {
+  pointer-events: none;
+}
+
+.drop-target.hot {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+@keyframes drop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .drop-zone {
+    animation: none;
+  }
+}
+
+.upload-note .alert-body {
+  flex: 1;
+}
+
+.upload-note .progress {
+  margin-top: 0.4rem;
 }
 
 .list-empty {
@@ -672,6 +1341,40 @@ onUnmounted(() => {
   color: var(--text);
   text-align: left;
   cursor: pointer;
+  user-select: none; /* Shift-click selects rows, not text */
+}
+
+.row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* The checkbox shows on hover, and on every row once one is checked (and
+   always on touch screens, which have no hover). */
+.row-check {
+  flex: none;
+  display: none;
+  width: 16px;
+  height: 16px;
+  margin: 17px 0 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.row:hover .row-check,
+.row:focus-within .row-check,
+.list.checking .row-check {
+  display: block;
+}
+
+@media (pointer: coarse) {
+  .row-check {
+    display: block;
+  }
+}
+
+.row.checked {
+  background: var(--accent-soft);
 }
 
 .row:hover {
@@ -773,6 +1476,32 @@ onUnmounted(() => {
   font-size: 0.72rem;
 }
 
+.row-age {
+  line-height: 24px;
+}
+
+/* Delete takes the place of the age when the row is pointed at or shown. */
+.row-del {
+  display: none;
+  color: var(--text-muted);
+}
+
+.row:hover .row-del,
+.row:focus-within .row-del,
+.row.selected .row-del {
+  display: inline-flex;
+}
+
+.row:hover .row-age,
+.row:focus-within .row-age,
+.row.selected:has(.row-del) .row-age {
+  display: none;
+}
+
+.row-del:hover:not(:disabled) {
+  color: var(--danger);
+}
+
 .check-tag {
   padding: 0.02rem 0.4rem;
   border-radius: 999px;
@@ -788,6 +1517,11 @@ onUnmounted(() => {
   padding: 0.55rem 0.9rem;
   border-top: 1px solid var(--border);
   font-size: 0.72rem;
+}
+
+.list-foot > span,
+.foot-link {
+  white-space: nowrap;
 }
 
 .foot-link {
@@ -821,6 +1555,38 @@ onUnmounted(() => {
 }
 
 /* --- decision --- */
+
+.mobile-preview {
+  display: none;
+  width: 100%;
+  margin: 0 0 1rem;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: none;
+  font: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
+
+.modal-doc {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+}
+
+.modal-doc .modal-frame {
+  border-radius: 0;
+}
+
+.modal-pages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+}
 
 .panel-pane {
   min-height: 0;
@@ -955,6 +1721,15 @@ onUnmounted(() => {
   }
   .panel-top .back {
     display: inline-flex;
+  }
+  .panel-top .show-doc {
+    display: none;
+  }
+  .mobile-preview {
+    display: block;
+  }
+  .modal-pages {
+    border-radius: 0;
   }
   .list-foot .kbd,
   .list-foot > span {

@@ -51,7 +51,7 @@ func TestDispatchCallsHandleOnceForSamePath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	w := &Watcher{f: localFS(t, dir), seen: map[string]bool{}}
+	w := &Watcher{f: localFS(t, dir), seen: map[string]time.Time{}}
 	calls := make(chan string, 10)
 	ctx := context.Background()
 
@@ -79,7 +79,7 @@ func TestScanDispatchesNewFilesAndSkipsAlreadySeen(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	w := &Watcher{f: localFS(t, dir), seen: map[string]bool{}}
+	w := &Watcher{f: localFS(t, dir), seen: map[string]time.Time{}}
 	calls := make(chan string, 10)
 	handle := func(p string) { calls <- p }
 	ctx := context.Background()
@@ -164,7 +164,7 @@ func TestScanIgnoresFoldersHiddenAndNonPDFFiles(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("x"), 0o644)
 	os.WriteFile(filepath.Join(dir, "ok.pdf"), []byte("x"), 0o644)
 
-	w := &Watcher{f: localFS(t, dir), seen: map[string]bool{}}
+	w := &Watcher{f: localFS(t, dir), seen: map[string]time.Time{}}
 	calls := make(chan string, 10)
 	w.scan(context.Background(), func(p string) { calls <- p })
 
@@ -234,4 +234,40 @@ func TestRunPollsAnOwnCloudFolder(t *testing.T) {
 		t.Fatalf("%s handled twice", p)
 	case <-time.After(600 * time.Millisecond):
 	}
+}
+
+// A file that left the folder (filed, deleted) is forgotten, so a new file of
+// the same name later — the same document dropped in again — is handled too.
+func TestScanHandlesAFileAgainAfterItLeftTheFolder(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scan.pdf")
+	if err := os.WriteFile(path, []byte("%PDF-1.4 ..."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w := &Watcher{f: localFS(t, dir), seen: map[string]time.Time{}}
+	calls := make(chan string, 10)
+	handle := func(p string) { calls <- p }
+	ctx := context.Background()
+
+	wantCall := func(what string) {
+		t.Helper()
+		select {
+		case <-calls:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("expected %s to be dispatched", what)
+		}
+	}
+
+	w.scan(ctx, handle)
+	wantCall("the first file")
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	w.scan(ctx, handle) // notices it is gone
+	if err := os.WriteFile(path, []byte("%PDF-1.4 again"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w.scan(ctx, handle)
+	wantCall("the file of the same name")
 }

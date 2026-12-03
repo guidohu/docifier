@@ -80,6 +80,61 @@ export function pendingFileUrl(id) {
   return `/api/pending/${id}/file`
 }
 
+// The document as one image per page, for phones: their browsers show a PDF
+// in an iframe as a blank box or only its first page.
+export function fetchPendingPages(id) {
+  return request(`/api/pending/${id}/pages`)
+}
+
+// page is 1-based. thumb asks for a small image (for the row of page
+// thumbnails); v is the document's version from fetchPendingPages, so an
+// edited document's pages aren't taken from the browser's cache.
+export function pendingPageUrl(id, page, { thumb = false, v = '' } = {}) {
+  const qs = new URLSearchParams()
+  if (thumb) qs.set('size', 'thumb')
+  if (v) qs.set('v', v)
+  const q = qs.toString()
+  return `/api/pending/${id}/pages/${page}${q ? '?' + q : ''}`
+}
+
+// Deletes pages (1-based) from a document in the inbox; its suggestion stays.
+export function deletePendingPages(id, pages) {
+  return request(`/api/pending/${id}/delete-pages`, { method: 'POST', body: JSON.stringify({ pages }) })
+}
+
+// Joins documents into the first of them, their pages in the order given; it
+// is then read again. Resolves to { id, failed, error }.
+export function combinePending(ids) {
+  return request('/api/pending/combine', { method: 'POST', body: JSON.stringify({ ids }) })
+}
+
+// Adds PDFs (File objects) to the inbox folder called folder ('' for the
+// first), where they are read like any scan. onProgress gets the fraction
+// sent so far (0–1). Resolves to { files: [{ name, path, error }] }, one per
+// file: some may have been added and others not.
+export function uploadDocuments(files, { folder = '', onProgress = () => {} } = {}) {
+  const form = new FormData()
+  for (const f of files) form.append('file', f, f.name)
+  const qs = folder ? `?folder=${encodeURIComponent(folder)}` : ''
+  // XMLHttpRequest rather than fetch: only it reports upload progress.
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', `/api/pending/upload${qs}`)
+    xhr.withCredentials = true
+    xhr.responseType = 'json'
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress(e.loaded / e.total)
+    }
+    xhr.onload = () => {
+      if (xhr.status === 401) onUnauthorized()
+      if (xhr.status >= 200 && xhr.status < 300) resolve(xhr.response)
+      else reject(new Error(xhr.response?.error || xhr.statusText || `Upload failed (${xhr.status})`))
+    }
+    xhr.onerror = () => reject(new Error("The documents couldn't be sent — is the server reachable?"))
+    xhr.send(form)
+  })
+}
+
 export function reprocessAllPending() {
   return request('/api/pending/reprocess-all', { method: 'POST' })
 }

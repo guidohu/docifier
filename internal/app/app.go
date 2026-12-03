@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"docifier/internal/index"
 	"docifier/internal/ocr"
@@ -199,6 +200,52 @@ type UserState struct {
 	archive     storage.FS
 	openErr     error
 	watchCancel context.CancelFunc
+
+	// claimed holds files docifier itself put into the upload folder and is
+	// already processing (documents added in the browser), with when: the
+	// watcher leaves each alone when it comes across it.
+	claimMu sync.Mutex
+	claimed map[string]time.Time
+}
+
+// claimTTL is how long a claim holds: the watcher comes across a file
+// within a minute or so; one it never sees (deleted at once) must not keep
+// a later file of the same name from being processed.
+const claimTTL = 10 * time.Minute
+
+// Claim tells the watcher that rel, a file about to appear in the upload
+// folder, is processed already and must not be processed again when the
+// watcher comes across it.
+func (u *UserState) Claim(rel string) {
+	u.claimMu.Lock()
+	defer u.claimMu.Unlock()
+	if u.claimed == nil {
+		u.claimed = map[string]time.Time{}
+	}
+	now := time.Now()
+	for p, at := range u.claimed {
+		if now.Sub(at) > claimTTL {
+			delete(u.claimed, p)
+		}
+	}
+	u.claimed[rel] = now
+}
+
+// Unclaim drops a claim for a file that didn't appear after all.
+func (u *UserState) Unclaim(rel string) {
+	u.claimMu.Lock()
+	defer u.claimMu.Unlock()
+	delete(u.claimed, rel)
+}
+
+// takeClaim reports whether rel was claimed (recently), and drops the claim:
+// the watcher comes across a file once while it stays in the folder.
+func (u *UserState) takeClaim(rel string) bool {
+	u.claimMu.Lock()
+	defer u.claimMu.Unlock()
+	at, ok := u.claimed[rel]
+	delete(u.claimed, rel)
+	return ok && time.Since(at) <= claimTTL
 }
 
 func (u *UserState) Name() string { return u.name }
@@ -668,6 +715,10 @@ func (u *UserState) reconcileWatcher() {
 	go func() {
 		log.Printf("watching %s's upload folder (%s) for new PDFs", u.name, upload.Kind())
 		if err := watcher.Run(ctx, upload, func(rel string) {
+			// Added in the browser: already being processed.
+			if u.takeClaim(rel) {
+				return
+			}
 			// A file that already has a suggestion, or that was rejected,
 			// stays in the upload folder. The watcher's scan after a restart
 			// or a change of folders must not run the models on it again (or

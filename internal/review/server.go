@@ -23,6 +23,7 @@ import (
 	"docifier/internal/app"
 	"docifier/internal/auth"
 	"docifier/internal/index"
+	"docifier/internal/pdfdoc"
 	"docifier/internal/storage"
 	"docifier/internal/store"
 	"docifier/internal/suggest"
@@ -54,6 +55,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/pending/{id}/undo", s.handleAPIUndo)
 	mux.HandleFunc("GET /api/accepted", s.handleAPIAccepted)
 	mux.HandleFunc("GET /api/pending/{id}/file", s.handleAPIPendingFile)
+	mux.HandleFunc("GET /api/pending/{id}/pages", s.handleAPIPendingPages)
+	mux.HandleFunc("GET /api/pending/{id}/pages/{page}", s.handleAPIPendingPage)
+	mux.HandleFunc("POST /api/pending/{id}/delete-pages", s.handleAPIDeletePages)
+	mux.HandleFunc("POST /api/pending/combine", s.handleAPICombine)
+	mux.HandleFunc("POST "+uploadPath, s.handleAPIUpload)
 	mux.HandleFunc("GET /api/archive/status", s.handleAPIArchiveStatus)
 	mux.HandleFunc("POST /api/archive/sync", s.handleAPIArchiveSync)
 	mux.HandleFunc("POST /api/archive/scan", s.handleAPIArchiveScan)
@@ -224,6 +230,115 @@ func (s *Server) handleAPIPendingFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	storage.ServeFile(w, r, upload, item.SourcePath, false)
+}
+
+// Page images for the review UI on phones: mobile browsers show a PDF in an
+// iframe as a blank box or only its first page, so there the document is
+// shown as one image per page instead.
+const (
+	pageImageDPI     = 130 // an A4 page about 1075px wide: sharp on a phone
+	pageImageQuality = 80
+	// ?size=thumb: for the row of page thumbnails beside the document.
+	pageThumbDPI = 30
+)
+
+// fetchPendingPDF downloads a pending item's source document to a local
+// file (a no-op for local folders), or writes a 404 and returns ok=false.
+// version changes whenever the file does (it is made of its size and
+// modification time), so the UI can tell page images of an edited document
+// from the ones it has cached.
+func (s *Server) fetchPendingPDF(w http.ResponseWriter, r *http.Request) (local, version string, cleanup func(), ok bool) {
+	user, u := s.userOf(r)
+	id, err := parseID(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return "", "", nil, false
+	}
+	item, err := s.App.DB.PendingByID(user, id)
+	if err != nil || !storage.IsPDF(item.SourcePath) {
+		http.NotFound(w, r)
+		return "", "", nil, false
+	}
+	upload := u.Upload()
+	if upload == nil {
+		http.NotFound(w, r)
+		return "", "", nil, false
+	}
+	e, err := upload.Stat(r.Context(), item.SourcePath)
+	if err != nil || e.IsDir {
+		http.NotFound(w, r)
+		return "", "", nil, false
+	}
+	local, cleanup, err = storage.Fetch(r.Context(), upload, item.SourcePath)
+	if err != nil {
+		http.NotFound(w, r)
+		return "", "", nil, false
+	}
+	return local, fileVersion(e), cleanup, true
+}
+
+func fileVersion(e storage.Entry) string {
+	return strconv.FormatInt(e.Size, 36) + "-" + strconv.FormatInt(e.ModTime.UnixNano(), 36)
+}
+
+type pagesResponse struct {
+	Count   int    `json:"count"`
+	Version string `json:"version"`
+	// Blank lists the pages (1-based) that look empty, such as the backs of
+	// single-sided letters scanned in duplex.
+	Blank []int `json:"blank,omitempty"`
+}
+
+func (s *Server) handleAPIPendingPages(w http.ResponseWriter, r *http.Request) {
+	local, version, cleanup, ok := s.fetchPendingPDF(w, r)
+	if !ok {
+		return
+	}
+	defer cleanup()
+	pages, err := pdfdoc.Pages(local)
+	if err != nil {
+		writeJSONError(w, http.StatusUnprocessableEntity, "the document could not be opened")
+		return
+	}
+	resp := pagesResponse{Count: len(pages), Version: version}
+	for i, p := range pages {
+		if p.Blank {
+			resp.Blank = append(resp.Blank, i+1)
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleAPIPendingPage(w http.ResponseWriter, r *http.Request) {
+	page, err := strconv.Atoi(r.PathValue("page"))
+	if err != nil || page < 1 {
+		writeJSONError(w, http.StatusBadRequest, "invalid page")
+		return
+	}
+	local, _, cleanup, ok := s.fetchPendingPDF(w, r)
+	if !ok {
+		return
+	}
+	defer cleanup()
+	dpi := float64(pageImageDPI)
+	if r.URL.Query().Get("size") == "thumb" {
+		dpi = pageThumbDPI
+	}
+	img, err := pdfdoc.RenderJPEG(local, page-1, dpi, pageImageQuality)
+	if errors.Is(err, pdfdoc.ErrNoSuchPage) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		log.Printf("render page %d of pending %s: %v", page, r.PathValue("id"), err)
+		writeJSONError(w, http.StatusUnprocessableEntity, "the page could not be rendered")
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	// Short: the text layer step may still replace the file, and so may
+	// deleting pages (the UI asks for ?v=<version> after an edit).
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.Write(img)
 }
 
 type acceptRequest struct {
