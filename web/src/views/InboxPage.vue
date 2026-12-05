@@ -103,8 +103,13 @@ watch(selectedId, () => (docPage.value = null))
 // Documents being read can't be edited: the pipeline may replace the file.
 const editable = computed(() => !!selected.value && selected.value.kind !== 'processing')
 
+// The browser's own PDF viewer, minus its page sidebar: PageRail already
+// shows the pages. navpanes=0 is for Chrome/Edge, pagemode=none for Firefox
+// (pdf.js); Safari shows no sidebar anyway.
 function frameSrc(id) {
-  return pendingFileUrl(id) + (docPage.value ? `#page=${docPage.value}` : '')
+  const params = ['navpanes=0', 'pagemode=none']
+  if (docPage.value) params.unshift(`page=${docPage.value}`)
+  return `${pendingFileUrl(id)}#${params.join('&')}`
 }
 
 // page: the page to stay on (after turning it); otherwise back to the start,
